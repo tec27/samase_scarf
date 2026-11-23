@@ -1534,7 +1534,17 @@ fn everything_12310f() {
 
 #[test]
 fn everything_12310g() {
-    test_with_extra_checks_32_64(Path::new("12310g.exe"), |_ctx, _analysis| {
+    test_with_extra_checks(Path::new("12310g.exe"), |ctx, analysis| {
+        assert_eq!(analysis.game_screen_rclick().unwrap().0, 0x753da0);
+        assert_eq!(analysis.set_follow_unit().unwrap().0, 0x748e80);
+        assert_eq!(analysis.follow_unit_unique_id().unwrap(), ctx.mem32c(0x11a426c));
+        assert_eq!(analysis.follow_view_active().unwrap(), ctx.mem8c(0x11a4270));
+    });
+    test_with_extra_checks_64(Path::new("12310g.exe"), |ctx, analysis| {
+        assert_eq!(analysis.game_screen_rclick().unwrap().0, 0x1403b1490);
+        assert_eq!(analysis.set_follow_unit().unwrap().0, 0x1403a4cc0);
+        assert_eq!(analysis.follow_unit_unique_id().unwrap(), ctx.mem32c(0x1410954f4));
+        assert_eq!(analysis.follow_view_active().unwrap(), ctx.mem8c(0x1410954f8));
     });
 }
 
@@ -1732,7 +1742,8 @@ fn test_nongeneric<'e, E: ExecutionState<'e>>(
                 IsCyclingColorTable | TriggerElapsedTimeTickTimer | LeaderboardRefreshTimer |
                 AiExpansionPlayerCursor | ScreenScrollMaxX | ScreenScrollMaxY |
                 ScreenScrollBottomPaddingTiles | ScreenScrollLastTickNegated |
-                CursorAnimationNextTick | CursorAnimationFrame | PaletteCycleLastTick =>
+                CursorAnimationNextTick | CursorAnimationFrame | PaletteCycleLastTick |
+                FollowViewActive | FollowUnitUniqueId =>
             {
                 check_global_opt(result, binary, op.name());
             }

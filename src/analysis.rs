@@ -778,6 +778,11 @@ results! {
         // minimap dialog init, which also calls it immediately.
         UpdateMinimapDialogHorizontalOffset => update_minimap_dialog_horizontal_offset =>
             cache_minimap_event_handler,
+        // (unit, toggle: u32) -> (); cdecl on 32-bit. Has the game screen follow `unit` for
+        // a replay viewer or observer, or stops following if `unit` is null, or if `toggle`
+        // is nonzero and `unit` is already being followed. game_screen_rclick calls this
+        // with toggle 1 when a replay viewer or observer right clicks.
+        SetFollowUnit => set_follow_unit => cache_follow_unit,
     }
 }
 
@@ -1281,6 +1286,12 @@ results! {
         // Points to the deadline of the first entry.
         DelayedControlActivations => delayed_control_activations =>
             cache_delayed_control_activations,
+        // u8; nonzero while the game screen follows a unit or another player's view.
+        // move_screen does nothing while it is set.
+        FollowViewActive => follow_view_active => cache_follow_unit,
+        // u32; unique id of the unit that the game screen follows, 0 when following a
+        // player's view instead.
+        FollowUnitUniqueId => follow_unit_unique_id => cache_follow_unit,
     }
 }
 
@@ -2903,6 +2914,33 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
                 clientside::rclick_feedback(actx, game_screen_rclick, draw_cursor_marker);
             Some(([result.show_cursor_marker_at, result.set_sprite_selection_flash_timer], []))
         })
+    }
+
+    fn cache_follow_unit(&mut self, actx: &AnalysisCtx<'e, E>) {
+        use AddressAnalysis::*;
+        use OperandAnalysis::*;
+        self.cache_many(&[SetFollowUnit], &[FollowViewActive, FollowUnitUniqueId], |s| {
+            let game_screen_rclick = s.game_screen_rclick(actx)?;
+            let find_unit_for_click = s.find_unit_for_click(actx)?;
+            let move_screen = s.move_screen(actx)?;
+            let result = clientside::analyze_follow_unit(
+                actx,
+                game_screen_rclick,
+                find_unit_for_click,
+                move_screen,
+            );
+            Some((
+                [result.set_follow_unit],
+                [result.follow_view_active, result.follow_unit_unique_id],
+            ))
+        })
+    }
+
+    fn find_unit_for_click(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<E::VirtualAddress> {
+        self.cache_many_addr(
+            AddressAnalysis::FindUnitForClick,
+            |s| s.cache_targeting_lclick(actx),
+        )
     }
 
     fn cache_select_map_entry(&mut self, actx: &AnalysisCtx<'e, E>) {

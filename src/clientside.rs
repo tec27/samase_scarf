@@ -4019,3 +4019,216 @@ fn does_show_cursor_marker<'e, E: ExecutionState<'e>>(
     analysis.analyze(&mut analyzer);
     analyzer.result
 }
+
+pub(crate) struct FollowUnit<'e, Va: VirtualAddress> {
+    pub set_follow_unit: Option<Va>,
+    pub follow_view_active: Option<Operand<'e>>,
+    pub follow_unit_unique_id: Option<Operand<'e>>,
+}
+
+pub(crate) fn analyze_follow_unit<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    game_screen_rclick: E::VirtualAddress,
+    find_unit_for_click: E::VirtualAddress,
+    move_screen: E::VirtualAddress,
+) -> FollowUnit<'e, E::VirtualAddress> {
+    // When a replay viewer or observer right clicks, game_screen_rclick does
+    //  if is_replay_or_observer() {
+    //      mouse_event_to_map_point(&pos, event);
+    //      set_follow_unit(find_unit_for_click(pos.x, pos.y), 1);
+    //      return;
+    //  }
+    // and set_follow_unit(unit, toggle) is
+    //  id = unit_unique_id(unit);
+    //  already = follow_view_active && id == follow_unit_unique_id;
+    //  if id == 0 || (toggle != 0 && already) {
+    //      follow_view_active = 0;
+    //      follow_unit_unique_id = 0;
+    //  } else {
+    //      follow_view_active = 1;
+    //      follow_unit_unique_id = id;
+    //  }
+    // follow_view_active is also set when following a player's view, and move_screen does
+    // nothing while it is set:
+    //  if !is_smooth_screen_scroll_active() && !is_follow_player_view_active(0) {
+    //      set_screen_position(x, y);
+    //  }
+    // with is_follow_player_view_active checking follow_view_active.
+    //
+    // So set_follow_unit is the function called with (find_unit_for_click(..), 1) that
+    // stores both 1 and 0 to a byte that move_screen (or a function it calls) checks,
+    // and both a computed value and 0 to a single u32 global.
+    let mut result = FollowUnit {
+        set_follow_unit: None,
+        follow_view_active: None,
+        follow_unit_unique_id: None,
+    };
+    let bump = &actx.bump;
+    let mut analyzer = FollowUnitCallAnalyzer::<E> {
+        find_unit_for_click,
+        candidates: bumpvec_with_capacity(0x4, bump),
+    };
+    let mut analysis = FuncAnalysis::new(actx.binary, actx.ctx, game_screen_rclick);
+    analysis.analyze(&mut analyzer);
+    if analyzer.candidates.is_empty() {
+        return result;
+    }
+    let move_screen_bytes = byte_globals_checked_by(actx, move_screen);
+    for (i, &func) in analyzer.candidates.iter().enumerate() {
+        if analyzer.candidates[..i].contains(&func) {
+            continue;
+        }
+        let stores = follow_unit_stores(actx, func);
+        let flag = stores.flag_set.iter()
+            .copied()
+            .find(|&x| stores.flag_cleared.contains(&x) && move_screen_bytes.contains(&x));
+        let Some(flag) = flag else { continue };
+        let mut ids = stores.id_set.iter()
+            .copied()
+            .filter(|&x| stores.id_cleared.contains(&x));
+        let (Some(id), None) = (ids.next(), ids.next()) else { continue };
+        result.set_follow_unit = Some(func);
+        result.follow_view_active = Some(flag);
+        result.follow_unit_unique_id = Some(id);
+        break;
+    }
+    result
+}
+
+/// Returns Mem8 globals that `func`, or a function it calls, compares in a jump condition.
+fn byte_globals_checked_by<'acx, 'e, E: ExecutionState<'e>>(
+    actx: &'acx AnalysisCtx<'e, E>,
+    func: E::VirtualAddress,
+) -> BumpVec<'acx, Operand<'e>> {
+    struct Analyzer<'acx, 'e, E: ExecutionState<'e>> {
+        result: BumpVec<'acx, Operand<'e>>,
+        inline_depth: u8,
+        phantom: std::marker::PhantomData<E>,
+    }
+
+    impl<'acx, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for Analyzer<'acx, 'e, E> {
+        type State = analysis::DefaultState;
+        type Exec = E;
+        fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+            match *op {
+                Operation::Call(dest) => {
+                    if self.inline_depth == 0 {
+                        if let Some(dest) = ctrl.resolve_va(dest) {
+                            self.inline_depth = 1;
+                            ctrl.analyze_with_current_state(self, dest);
+                            self.inline_depth = 0;
+                        }
+                    }
+                }
+                Operation::Jump { condition, .. } => {
+                    let condition = ctrl.resolve(condition);
+                    for part in condition.iter_no_mem_addr() {
+                        let is_global_byte = part.if_memory()
+                            .is_some_and(|x| x.size == MemAccessSize::Mem8 && x.is_global());
+                        if is_global_byte && !self.result.contains(&part) {
+                            self.result.push(part);
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+
+    let mut analyzer = Analyzer::<E> {
+        result: bumpvec_with_capacity(0x8, &actx.bump),
+        inline_depth: 0,
+        phantom: Default::default(),
+    };
+    let mut analysis = FuncAnalysis::new(actx.binary, actx.ctx, func);
+    analysis.analyze(&mut analyzer);
+    analyzer.result
+}
+
+struct FollowUnitCallAnalyzer<'acx, 'e, E: ExecutionState<'e>> {
+    find_unit_for_click: E::VirtualAddress,
+    /// Functions called with (find_unit_for_click(..), 1).
+    candidates: BumpVec<'acx, E::VirtualAddress>,
+}
+
+impl<'acx, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
+    FollowUnitCallAnalyzer<'acx, 'e, E>
+{
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        if let Operation::Call(dest) = *op {
+            let Some(dest) = ctrl.resolve_va(dest) else { return };
+            if dest == self.find_unit_for_click {
+                ctrl.do_call_with_result(ctrl.ctx().custom(0));
+                return;
+            }
+            let is_candidate = ctrl.resolve_arg(0).unwrap_and_mask().if_custom() == Some(0) &&
+                ctrl.resolve_arg_u8(1).if_constant() == Some(1);
+            if is_candidate {
+                self.candidates.push(dest);
+            }
+        }
+    }
+}
+
+/// Globals that a function stores to, without duplicates.
+struct FollowUnitStores<'acx, 'e> {
+    /// Mem8 globals assigned 1.
+    flag_set: BumpVec<'acx, Operand<'e>>,
+    /// Mem8 globals assigned 0.
+    flag_cleared: BumpVec<'acx, Operand<'e>>,
+    /// Mem32 globals assigned a non-constant value.
+    id_set: BumpVec<'acx, Operand<'e>>,
+    /// Mem32 globals assigned 0.
+    id_cleared: BumpVec<'acx, Operand<'e>>,
+}
+
+fn follow_unit_stores<'acx, 'e, E: ExecutionState<'e>>(
+    actx: &'acx AnalysisCtx<'e, E>,
+    func: E::VirtualAddress,
+) -> FollowUnitStores<'acx, 'e> {
+    struct Analyzer<'acx, 'e, E: ExecutionState<'e>> {
+        result: FollowUnitStores<'acx, 'e>,
+        phantom: std::marker::PhantomData<E>,
+    }
+
+    impl<'acx, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for Analyzer<'acx, 'e, E> {
+        type State = analysis::DefaultState;
+        type Exec = E;
+        fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+            if let Operation::Move(DestOperand::Memory(ref mem), value) = *op {
+                let dest = ctrl.resolve_mem(mem);
+                if !dest.is_global() || dest.if_constant_address().is_none() {
+                    return;
+                }
+                let value = ctrl.resolve(value);
+                let list = match (dest.size, value.if_constant()) {
+                    (MemAccessSize::Mem8, Some(1)) => &mut self.result.flag_set,
+                    (MemAccessSize::Mem8, Some(0)) => &mut self.result.flag_cleared,
+                    (MemAccessSize::Mem32, Some(0)) => &mut self.result.id_cleared,
+                    (MemAccessSize::Mem32, None) => &mut self.result.id_set,
+                    _ => return,
+                };
+                let dest = ctrl.ctx().memory(&dest);
+                if !list.contains(&dest) {
+                    list.push(dest);
+                }
+            }
+        }
+    }
+
+    let bump = &actx.bump;
+    let mut analyzer = Analyzer::<E> {
+        result: FollowUnitStores {
+            flag_set: bumpvec_with_capacity(0x4, bump),
+            flag_cleared: bumpvec_with_capacity(0x4, bump),
+            id_set: bumpvec_with_capacity(0x4, bump),
+            id_cleared: bumpvec_with_capacity(0x4, bump),
+        },
+        phantom: Default::default(),
+    };
+    let mut analysis = FuncAnalysis::new(actx.binary, actx.ctx, func);
+    analysis.analyze(&mut analyzer);
+    analyzer.result
+}

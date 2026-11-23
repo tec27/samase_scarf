@@ -273,6 +273,7 @@ serialize_images: 005437b0
 serialize_sprites: 005470d0
 set_briefing_music: 00677e40
 set_current_cursor_type: 00622130
+set_follow_unit: 006c8870
 set_music: 006fe280
 set_scmain_state: 0068ce20
 set_screen_position: 0060a110
@@ -492,6 +493,8 @@ flingy_x_old: Mem16[dcf728]
 flingy_y_new: Mem16[dcf724]
 flingy_y_old: Mem16[dcf72c]
 foliage_state: None
+follow_unit_unique_id: Mem32[fd5f84]
+follow_view_active: Mem8[fd5f88]
 fonts: 1001010
 force_colors: d828e0
 game: (Mem32[d7bb08] ^ f189da3)

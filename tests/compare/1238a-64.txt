@@ -273,6 +273,7 @@ serialize_images: 140193ce0
 serialize_sprites: 14019b1e0
 set_briefing_music: 140365670
 set_current_cursor_type: 1402ea690
+set_follow_unit: 1403d50a0
 set_music: 140413bb0
 set_scmain_state: 140380390
 set_screen_position: 1402c78f0
@@ -492,6 +493,8 @@ flingy_x_old: Mem16[140e89bc8]
 flingy_y_new: Mem16[140e89bc4]
 flingy_y_old: Mem16[140e89bcc]
 foliage_state: 140efc3b0
+follow_unit_unique_id: Mem32[1410bdd54]
+follow_view_active: Mem8[1410bdd58]
 fonts: 1410ed228
 force_colors: 1410bdd60
 game: (Mem64[140dcd0a8] ^ 7b9da17f9b6e4722)
