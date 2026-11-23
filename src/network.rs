@@ -15,7 +15,7 @@ use crate::call_tracker::{CallTracker};
 use crate::switch::CompleteSwitch;
 use crate::util::{
     ControlExt, OperandExt, OptionExt, single_result_assign, if_arithmetic_eq_neq,
-    MemAccessExt,
+    MemAccessExt, bumpvec_with_capacity,
 };
 use crate::vtables::Vtables;
 
@@ -1759,4 +1759,150 @@ impl<'a, 'e, E: ExecutionState<'e>> TurnSyncAnalyzer<'a, 'e, E> {
             return;
         }
     }
+}
+
+/// Finds the u32 global that the turn sync hash xors with `local_visions`; the minimap
+/// tile vision mask, kept at `local_visions << 8`.
+///
+/// The hash is computed in a function that record_turn_sync_slot calls, or inline in
+/// record_turn_sync_slot, and contains
+///  (minimap_tile_vision_mask ^ local_visions) << (8 - local_player_id)
+/// Builds where record_turn_sync_slot isn't found check the functions using sync_data that
+/// store into its slots instead. Other functions using sync_data only read it, and are
+/// skipped without following their calls, as some of them call functions that are slow to
+/// analyze.
+pub(crate) fn minimap_tile_vision_mask<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    record_turn_sync_slot: Option<E::VirtualAddress>,
+    sync_data: Operand<'e>,
+    local_visions: Operand<'e>,
+    functions: &FunctionFinder<'_, 'e, E>,
+) -> Option<Operand<'e>> {
+    let mut candidates = bumpvec_with_capacity(0x8, &actx.bump);
+    match record_turn_sync_slot {
+        Some(s) => candidates.push(s),
+        None => {
+            let sync_data = sync_data.if_constant()?;
+            let global_refs = functions.find_functions_using_global(
+                actx,
+                E::VirtualAddress::from_u64(sync_data),
+            );
+            for global_ref in &global_refs {
+                let func = global_ref.func_entry;
+                if !candidates.contains(&func) && stores_to_sync_slot(actx, func, sync_data) {
+                    candidates.push(func);
+                }
+            }
+        }
+    }
+    let mut result = None;
+    for &func in candidates.iter() {
+        let mut analyzer = VisionMaskAnalyzer::<E> {
+            local_visions,
+            result: None,
+            inline_depth: 0,
+            phantom: Default::default(),
+        };
+        let mut analysis = FuncAnalysis::new(actx.binary, actx.ctx, func);
+        analysis.analyze(&mut analyzer);
+        if single_result_assign(analyzer.result, &mut result) {
+            break;
+        }
+    }
+    result
+}
+
+struct VisionMaskAnalyzer<'e, E: ExecutionState<'e>> {
+    local_visions: Operand<'e>,
+    result: Option<Operand<'e>>,
+    inline_depth: u8,
+    phantom: std::marker::PhantomData<(*const E, &'e ())>,
+}
+
+impl<'e, E: ExecutionState<'e>> analysis::Analyzer<'e> for VisionMaskAnalyzer<'e, E> {
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        match *op {
+            Operation::Move(_, value) if value.if_arithmetic_xor().is_some() => {
+                let value = ctrl.resolve(value);
+                for part in value.iter_no_mem_addr() {
+                    let Some((l, r)) = part.if_arithmetic_xor() else { continue };
+                    let other = Operand::either(l, r, |x| {
+                        (x.unwrap_and_mask() == self.local_visions).then_some(())
+                    });
+                    let Some((_, mask)) = other else { continue };
+                    let mask = mask.unwrap_and_mask();
+                    let is_global = mask.if_memory()
+                        .is_some_and(|x| {
+                            x.size == MemAccessSize::Mem32 && x.if_constant_address().is_some()
+                        });
+                    if is_global && mask != self.local_visions {
+                        self.result = Some(mask);
+                        ctrl.end_analysis();
+                        return;
+                    }
+                }
+            }
+            Operation::Call(dest) if self.inline_depth == 0 => {
+                if let Some(dest) = ctrl.resolve_va(dest) {
+                    self.inline_depth = 1;
+                    ctrl.analyze_with_current_state(self, dest);
+                    self.inline_depth = 0;
+                    if self.result.is_some() {
+                        ctrl.end_analysis();
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+/// Checks that `func` stores to `sync_data + index * slot_size + offset`, with offset
+/// inside the slot.
+fn stores_to_sync_slot<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    func: E::VirtualAddress,
+    sync_data: u64,
+) -> bool {
+    struct Analyzer<'e, E: ExecutionState<'e>> {
+        result: bool,
+        sync_data: u64,
+        phantom: std::marker::PhantomData<(*const E, &'e ())>,
+    }
+
+    impl<'e, E: ExecutionState<'e>> analysis::Analyzer<'e> for Analyzer<'e, E> {
+        type State = analysis::DefaultState;
+        type Exec = E;
+        fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+            match *op {
+                Operation::Move(DestOperand::Memory(ref mem), _) => {
+                    let mem = ctrl.resolve_mem(mem);
+                    let (base, offset) = mem.address();
+                    let slot_size = base.if_arithmetic_mul()
+                        .and_then(|(_, r)| r.if_constant());
+                    if let Some(slot_size) = slot_size {
+                        if offset.wrapping_sub(self.sync_data) < slot_size {
+                            self.result = true;
+                            ctrl.end_analysis();
+                        }
+                    }
+                }
+                Operation::Call(..) => {
+                    ctrl.skip_call_preserve_esp();
+                }
+                _ => (),
+            }
+        }
+    }
+
+    let mut analyzer = Analyzer::<E> {
+        result: false,
+        sync_data,
+        phantom: Default::default(),
+    };
+    let mut analysis = FuncAnalysis::new(actx.binary, actx.ctx, func);
+    analysis.analyze(&mut analyzer);
+    analyzer.result
 }

@@ -1158,6 +1158,10 @@ results! {
         CursorScaleFactor => cursor_scale_factor,
         MinimapColorMode => minimap_color_mode => cache_minimap_event_handler,
         MinimapTerrainHidden => minimap_terrain_hidden => cache_minimap_event_handler,
+        // u32; players whose vision the minimap terrain and fog show, one bit per player
+        // starting from bit 8. Kept at local_visions << 8, and xored with local_visions
+        // in the turn sync hash.
+        MinimapTileVisionMask => minimap_tile_vision_mask => cache_minimap_tile_vision_mask,
         OutgoingCommandBuffer => outgoing_command_buffer => cache_outgoing_commands,
         OutgoingCommandLength => outgoing_command_length => cache_outgoing_commands,
         BuiltinTurnLatency => builtin_turn_latency => cache_builtin_turn_latency,
@@ -5088,6 +5092,37 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
                 result.captured_minimap_marker_count_sync_value, result.current_sync_state_byte,
                 result.current_sync_check_hash, result.current_sync_vision_bytes]))
         })
+    }
+
+    fn record_turn_sync_slot(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<E::VirtualAddress> {
+        self.cache_many_addr(
+            AddressAnalysis::RecordTurnSyncSlot,
+            |s| s.cache_turn_sync_checks(actx),
+        )
+    }
+
+    fn cache_minimap_tile_vision_mask(&mut self, actx: &AnalysisCtx<'e, E>) {
+        self.cache_many(&[], &[OperandAnalysis::MinimapTileVisionMask], |s| {
+            let local_visions = s.local_visions(actx)?;
+            let sync_data = s.sync_data(actx)?;
+            let record_turn_sync_slot = s.record_turn_sync_slot(actx);
+            let functions = s.function_finder();
+            let result = network::minimap_tile_vision_mask(
+                actx,
+                record_turn_sync_slot,
+                sync_data,
+                local_visions,
+                &functions,
+            );
+            Some(([], [result]))
+        })
+    }
+
+    fn local_visions(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<Operand<'e>> {
+        self.cache_many_op(
+            OperandAnalysis::LocalVisions,
+            |s| s.cache_update_unit_visibility(actx),
+        )
     }
 
     fn process_events(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<E::VirtualAddress> {

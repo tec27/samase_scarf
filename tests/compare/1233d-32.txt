@@ -579,6 +579,7 @@ military_ai_pool_storage: efaca8
 minimap_color_mode: Mem8[10abb6e]
 minimap_cursor_type: Mem16[10a4230]
 minimap_terrain_hidden: Mem8[10abca2]
+minimap_tile_vision_mask: Mem32[10cc474]
 minitile_data: Mem32[ed659c]
 minitile_graphics: Mem32[f1291c]
 mouse_x: None
