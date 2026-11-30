@@ -4232,3 +4232,215 @@ fn follow_unit_stores<'acx, 'e, E: ExecutionState<'e>>(
     analysis.analyze(&mut analyzer);
     analyzer.result
 }
+
+pub(crate) fn activate_selection_hotkey<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    functions: &FunctionFinder<'_, 'e, E>,
+    select_units: E::VirtualAddress,
+) -> Option<E::VirtualAddress> {
+    // activate_selection_hotkey(group) is
+    //  if is_local_observer() {
+    //      return;
+    //  }
+    //  for id in game.selection_hotkeys[local_unique_player_id][group] until 0 {
+    //      unit = unit_from_unique_id(id);
+    //      if unit is visible, owned by command_user and can be group selected {
+    //          units[amount++] = unit;
+    //      }
+    //  }
+    //  if amount != 0 {
+    //      cancel_targeting_and_building_placement();
+    //      select_units(amount, units, 1, 0);
+    //      send_selection_hotkey_command(1, group, units, amount);
+    //  }
+    // where send_selection_hotkey_command(op, group, ..) sends the hotkey command
+    // {0x13, op, group}. Op 1 is recall and is sent only from here; assigning to or adding
+    // to a group sends op 0 / 2 with constant groups and without selecting units.
+    //
+    // So the function is the select_units caller whose next call after select_units
+    // gets 1 and the function's own first argument as its first two arguments.
+    let binary = actx.binary;
+    let ctx = actx.ctx;
+    let group = ctx.and_const(actx.arg_cache.on_entry(0), 0xff);
+    let callers = functions.find_callers(actx, select_units);
+    let funcs = functions.functions();
+    let mut result = None;
+    for caller in callers {
+        let new = entry_of_until(binary, &funcs, caller, |entry| {
+            let mut analyzer = ActivateSelectionHotkeyAnalyzer::<E> {
+                entry_of: EntryOf::Retry,
+                select_units,
+                call_address: caller,
+                group,
+                after_select_units: false,
+            };
+            let mut analysis = FuncAnalysis::new(binary, ctx, entry);
+            analysis.analyze(&mut analyzer);
+            analyzer.entry_of
+        });
+        if let EntryOfResult::Ok(entry, ()) = new {
+            single_result_assign(Some(entry), &mut result);
+        }
+    }
+    result
+}
+
+struct ActivateSelectionHotkeyAnalyzer<'e, E: ExecutionState<'e>> {
+    entry_of: EntryOf<()>,
+    select_units: E::VirtualAddress,
+    call_address: E::VirtualAddress,
+    /// First argument of the analyzed function as u8.
+    group: Operand<'e>,
+    after_select_units: bool,
+}
+
+impl<'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for ActivateSelectionHotkeyAnalyzer<'e, E> {
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        if let Operation::Call(dest) = *op {
+            if self.after_select_units {
+                self.after_select_units = false;
+                let is_recall = ctrl.resolve_arg_u8(0).if_constant() == Some(1) &&
+                    ctrl.resolve_arg_u8(1) == self.group;
+                if is_recall {
+                    self.entry_of = EntryOf::Ok(());
+                    ctrl.end_analysis();
+                }
+                return;
+            }
+            if ctrl.instruction_contains_address(self.call_address) &&
+                ctrl.resolve_va(dest) == Some(self.select_units)
+            {
+                self.entry_of = EntryOf::Stop;
+                self.after_select_units = true;
+            }
+        }
+    }
+}
+
+pub(crate) fn center_and_activate_selection_hotkey<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    functions: &FunctionFinder<'_, 'e, E>,
+    move_screen: E::VirtualAddress,
+    activate_selection_hotkey: E::VirtualAddress,
+) -> Option<E::VirtualAddress> {
+    // center_and_activate_selection_hotkey(group) is
+    //  center_view_on_selection_hotkey(group);
+    //  activate_selection_hotkey(group);
+    // where center_view_on_selection_hotkey moves the screen with move_screen to the
+    // average position of the group's units, and may be inlined.
+    // The other activate_selection_hotkey callers (the UI hotkey switch with constant
+    // groups, recalling a selection history group) don't move the screen, and the other
+    // center_view_on_selection_hotkey caller (send_selection_hotkey_command, centering
+    // on a double press) doesn't call activate_selection_hotkey.
+    //
+    // So the function is the one that calls move_screen, or calls a function that calls
+    // move_screen with its own first argument, and also calls or tail calls
+    // activate_selection_hotkey with its own first argument.
+    let binary = actx.binary;
+    let ctx = actx.ctx;
+    let funcs = functions.functions();
+    let group = ctx.and_const(actx.arg_cache.on_entry(0), 0xff);
+    let mut centering_funcs = bumpvec_with_capacity(0x10, &actx.bump);
+    let mut result = None;
+    let check = |call_address: E::VirtualAddress, centering_funcs: &[E::VirtualAddress]| {
+        entry_of_until(binary, &funcs, call_address, |entry| {
+            let mut analyzer = CenterAndActivateSelectionHotkeyAnalyzer::<E> {
+                entry_of: EntryOf::Retry,
+                call_address,
+                move_screen,
+                activate_selection_hotkey,
+                centering_funcs,
+                group,
+                entry_esp: ctx.register(4),
+                arg_cache: &actx.arg_cache,
+                centers: false,
+                activates: false,
+            };
+            let mut analysis = FuncAnalysis::new(binary, ctx, entry);
+            analysis.analyze(&mut analyzer);
+            if analyzer.centers && analyzer.activates {
+                EntryOf::Ok(())
+            } else {
+                analyzer.entry_of
+            }
+        })
+    };
+    // Functions calling move_screen directly; matches if centering was inlined.
+    for caller in functions.find_callers(actx, move_screen) {
+        match check(caller, &[]) {
+            EntryOfResult::Ok(entry, ()) => {
+                single_result_assign(Some(entry), &mut result);
+            }
+            EntryOfResult::Entry(entry) => {
+                if !centering_funcs.contains(&entry) {
+                    centering_funcs.push(entry);
+                }
+            }
+            EntryOfResult::None => (),
+        }
+    }
+    // Functions calling one of those.
+    for &func in centering_funcs.iter() {
+        for caller in functions.find_callers(actx, func) {
+            if let EntryOfResult::Ok(entry, ()) = check(caller, &centering_funcs) {
+                single_result_assign(Some(entry), &mut result);
+            }
+        }
+    }
+    result
+}
+
+struct CenterAndActivateSelectionHotkeyAnalyzer<'a, 'e, E: ExecutionState<'e>> {
+    entry_of: EntryOf<()>,
+    call_address: E::VirtualAddress,
+    move_screen: E::VirtualAddress,
+    activate_selection_hotkey: E::VirtualAddress,
+    /// Functions that call move_screen.
+    centering_funcs: &'a [E::VirtualAddress],
+    /// First argument of the analyzed function as u8.
+    group: Operand<'e>,
+    entry_esp: Operand<'e>,
+    arg_cache: &'a ArgCache<'e, E>,
+    centers: bool,
+    activates: bool,
+}
+
+impl<'a, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
+    CenterAndActivateSelectionHotkeyAnalyzer<'a, 'e, E>
+{
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        let Some((dest, is_tail)) = ctrl.call_or_tail_call(op, self.entry_esp) else {
+            return;
+        };
+        if ctrl.instruction_contains_address(self.call_address) {
+            self.entry_of = EntryOf::Stop;
+        }
+        let ctx = ctrl.ctx();
+        let arg = if is_tail {
+            ctrl.resolve(self.arg_cache.on_entry(0))
+        } else {
+            ctrl.resolve_arg(0)
+        };
+        let is_same_group = ctx.and_const(arg, 0xff) == self.group;
+        if dest == self.move_screen {
+            self.centers = true;
+        } else if is_same_group {
+            if dest == self.activate_selection_hotkey {
+                self.activates = true;
+            } else if self.centering_funcs.contains(&dest) {
+                self.centers = true;
+            }
+        }
+        if is_tail {
+            ctrl.end_branch();
+        } else {
+            // Keeps esp known after the call so that a tail call to
+            // activate_selection_hotkey after it is recognized.
+            ctrl.skip_call_preserve_esp();
+        }
+    }
+}

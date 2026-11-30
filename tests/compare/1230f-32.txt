@@ -1,4 +1,5 @@
 -- Main --
+activate_selection_hotkey: 006b1570
 add_ai_to_trained_unit: 0060b430
 add_asset_change_callback: 0053bd40
 add_building_ai: 00608260
@@ -47,6 +48,7 @@ calculate_path: 0070f570
 can_attack_unit: 00573990
 cancel_queued_unit: 0056d350
 cancel_unit: 0056b100
+center_and_activate_selection_hotkey: 006b1420
 change_ai_region_state: 0061f1b0
 check_cached_resources: 00645c40
 check_dat_requirements: 00526180

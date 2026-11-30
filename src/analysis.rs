@@ -534,6 +534,17 @@ results! {
         SetCurrentCursorType => set_current_cursor_type => cache_select_mouse_up,
         // select_units(amount, ptr_arr, bool, bool)
         SelectUnits => select_units => cache_select_mouse_up,
+        // (group: u8) -> (); cdecl on 32-bit. Recalls the local player's control group
+        // `group` (0-9; 10-17 are the selection history groups): selects the group's units
+        // that are still usable and sends the hotkey recall command. Does nothing for
+        // observers. Reads game.selection_hotkeys during the call.
+        ActivateSelectionHotkey => activate_selection_hotkey => cache_activate_selection_hotkey,
+        // (group: u8) -> (); cdecl on 32-bit. Moves the screen to the average position of
+        // control group `group`'s units (0-9 only), then calls or tail calls
+        // activate_selection_hotkey(group). Does nothing for observers. Reads
+        // game.selection_hotkeys before activate_selection_hotkey does.
+        CenterAndActivateSelectionHotkey => center_and_activate_selection_hotkey =>
+            cache_center_and_activate_selection_hotkey,
         UnitCanBeInfested => unit_can_be_infested => cache_order_infest,
         UnitDetachAddon => unit_detach_addon => cache_order_infest,
         UnitCanRally => unit_can_rally => cache_order_infest,
@@ -6013,6 +6024,44 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
                 );
                 Some(([r.decide_cursor_type, r.set_current_cursor_type, r.select_units], []))
             })
+    }
+
+    fn select_units(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<E::VirtualAddress> {
+        self.cache_many_addr(AddressAnalysis::SelectUnits, |s| s.cache_select_mouse_up(actx))
+    }
+
+    fn cache_activate_selection_hotkey(&mut self, actx: &AnalysisCtx<'e, E>) {
+        use AddressAnalysis::ActivateSelectionHotkey;
+        self.cache_single_address(ActivateSelectionHotkey, |s| {
+            let select_units = s.select_units(actx)?;
+            let funcs = s.function_finder();
+            clientside::activate_selection_hotkey(actx, &funcs, select_units)
+        });
+    }
+
+    fn activate_selection_hotkey(
+        &mut self,
+        actx: &AnalysisCtx<'e, E>,
+    ) -> Option<E::VirtualAddress> {
+        self.cache_many_addr(
+            AddressAnalysis::ActivateSelectionHotkey,
+            |s| s.cache_activate_selection_hotkey(actx),
+        )
+    }
+
+    fn cache_center_and_activate_selection_hotkey(&mut self, actx: &AnalysisCtx<'e, E>) {
+        use AddressAnalysis::CenterAndActivateSelectionHotkey;
+        self.cache_single_address(CenterAndActivateSelectionHotkey, |s| {
+            let move_screen = s.move_screen(actx)?;
+            let activate_selection_hotkey = s.activate_selection_hotkey(actx)?;
+            let funcs = s.function_finder();
+            clientside::center_and_activate_selection_hotkey(
+                actx,
+                &funcs,
+                move_screen,
+                activate_selection_hotkey,
+            )
+        });
     }
 
     fn cache_run_dialog_children(&mut self, actx: &AnalysisCtx<'e, E>) {
