@@ -1026,6 +1026,130 @@ impl<'a, 'acx, 'e, E: ExecutionState<'e>> SetLimitsAnalyzer<'a, 'acx, 'e, E> {
     }
 }
 
+pub(crate) struct PoolResizeFuncs<Va: VirtualAddress> {
+    pub resize_image_pool: Option<Va>,
+    pub resize_sprite_pool: Option<Va>,
+}
+
+/// Finds resize_image_pool(count) and resize_sprite_pool(count), which set_limits calls
+/// with the new image / sprite limits. resize_image_pool resizes the `images` vector;
+/// resize_sprite_pool resizes the `sprites` vector and then resizes the sprite draw
+/// buffers.
+///
+/// They are the functions called by set_limits which pass the image vector (limits.images
+/// has only that one) / the sprite vector (`sprites`, one of limits.sprites's vectors) as
+/// `this` to a call of their own, or which write the vector's length when the
+/// vector resize is inlined. The same functions are also used to set the default pool
+/// sizes on startup, but set_limits is the caller that is already known.
+pub(crate) fn pool_resize_funcs<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    set_limits: E::VirtualAddress,
+    image_vectors: &[Operand<'e>],
+    sprite_vector: Operand<'e>,
+) -> PoolResizeFuncs<E::VirtualAddress> {
+    let mut result = PoolResizeFuncs {
+        resize_image_pool: None,
+        resize_sprite_pool: None,
+    };
+    let ctx = actx.ctx;
+    let mut analyzer = PoolResizeAnalyzer::<E> {
+        result: &mut result,
+        image_vectors,
+        sprite_vector,
+        inline_depth: 0,
+        func_initial_esp: ctx.register(4),
+        current_func: E::VirtualAddress::from_u64(0),
+    };
+    let mut analysis = FuncAnalysis::new(actx.binary, ctx, set_limits);
+    analysis.analyze(&mut analyzer);
+    result
+}
+
+struct PoolResizeAnalyzer<'a, 'e, E: ExecutionState<'e>> {
+    result: &'a mut PoolResizeFuncs<E::VirtualAddress>,
+    image_vectors: &'a [Operand<'e>],
+    sprite_vector: Operand<'e>,
+    inline_depth: u8,
+    func_initial_esp: Operand<'e>,
+    /// Function that is being inlined
+    current_func: E::VirtualAddress,
+}
+
+impl<'a, 'e, E: ExecutionState<'e>> analysis::Analyzer<'e> for PoolResizeAnalyzer<'a, 'e, E> {
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        let ctx = ctrl.ctx();
+        match *op {
+            Operation::Call(dest) => {
+                if self.inline_depth != 0 {
+                    let this = ctrl.resolve_register(1);
+                    if self.check_resized_vector(ctrl, this) {
+                        return;
+                    }
+                }
+                // Some builds have set_limits call a function that calls the resize
+                // functions, so inline two levels.
+                if self.inline_depth < 2 {
+                    if let Some(dest) = ctrl.resolve_va(dest) {
+                        let old_func = self.current_func;
+                        let old_esp = self.func_initial_esp;
+                        self.inline_depth += 1;
+                        self.current_func = dest;
+                        self.func_initial_esp = ctrl.get_new_esp_for_call();
+                        ctrl.analyze_with_current_state(self, dest);
+                        self.inline_depth -= 1;
+                        self.current_func = old_func;
+                        self.func_initial_esp = old_esp;
+                        let done = self.result.resize_image_pool.is_some() &&
+                            self.result.resize_sprite_pool.is_some();
+                        if done {
+                            ctrl.end_analysis();
+                        }
+                    }
+                }
+            }
+            Operation::Jump { condition, .. } if self.inline_depth != 0 => {
+                // Tail call
+                if condition == ctx.const_1() &&
+                    ctrl.resolve_register(4) == self.func_initial_esp
+                {
+                    let this = ctrl.resolve_register(1);
+                    self.check_resized_vector(ctrl, this);
+                }
+            }
+            Operation::Move(DestOperand::Memory(ref mem), _) if self.inline_depth != 0 => {
+                // Inlined resize, vector.length = x
+                let mem = ctrl.resolve_mem(mem);
+                if let Some(c) = mem.if_constant_address() {
+                    let vector = ctx.constant(c.wrapping_sub(E::VirtualAddress::SIZE as u64));
+                    self.check_resized_vector(ctrl, vector);
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+impl<'a, 'e, E: ExecutionState<'e>> PoolResizeAnalyzer<'a, 'e, E> {
+    /// Returns true if `this` was one of the vectors (And ends analysis of the function)
+    fn check_resized_vector(
+        &mut self,
+        ctrl: &mut Control<'e, '_, '_, Self>,
+        this: Operand<'e>,
+    ) -> bool {
+        if self.image_vectors.contains(&this) {
+            single_result_assign(Some(self.current_func), &mut self.result.resize_image_pool);
+        } else if this == self.sprite_vector {
+            single_result_assign(Some(self.current_func), &mut self.result.resize_sprite_pool);
+        } else {
+            return false;
+        }
+        ctrl.end_analysis();
+        true
+    }
+}
+
 pub(crate) fn analyze_step_objects<'e, E: ExecutionState<'e>>(
     actx: &AnalysisCtx<'e, E>,
     step_objects: E::VirtualAddress,

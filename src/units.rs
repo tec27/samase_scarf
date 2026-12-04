@@ -78,6 +78,11 @@ pub(crate) struct PylonAura<'e, Va: VirtualAddress> {
     pub add_pylon_aura: Option<Va>,
 }
 
+pub(crate) struct PylonAuraVisibility<Va: VirtualAddress> {
+    pub show_pylon_auras: Option<Va>,
+    pub refresh_pylon_aura_visibility: Option<Va>,
+}
+
 pub(crate) struct UpdateUnitVisibility<'e, Va: VirtualAddress> {
     pub local_visions: Option<Operand<'e>>,
     pub first_free_selection_circle: Option<Operand<'e>>,
@@ -2335,6 +2340,173 @@ impl<'a, 'e, E: ExecutionState<'e>> analysis::Analyzer<'e> for PylonInitAnalyzer
                     }
                 }
             }
+        }
+    }
+}
+
+/// Finds the two functions that switch every pylon aura on or off, both called with no
+/// arguments when a pylon gets selected / deselected or building placement starts / ends.
+///
+/// Both walk the first_pylon list and call add_pylon_aura, so they are found from its
+/// callers. show_pylon_auras creates missing auras of the local player's pylons only
+/// through add_pylon_aura and ends with `pylon_auras_visible = 1`.
+/// refresh_pylon_aura_visibility hides every aura, creating the missing ones with
+/// add_pylon_aura or an inlined copy of it, and ends with `pylon_auras_visible = 0`.
+/// The other callers of add_pylon_aura (add_pylon_aura itself, order_init_pylon_power and
+/// the function rebuilding the pylon list) don't write 0 to pylon_auras_visible, and only
+/// add_pylon_aura and the inlined copies create sprites directly.
+///
+/// On older builds the inlined add_pylon_aura in refresh_pylon_aura_visibility calls
+/// show_pylon_auras instead of containing a copy of its loop, so if
+/// refresh_pylon_aura_visibility isn't a caller of add_pylon_aura, the callers of
+/// show_pylon_auras are checked the same way.
+pub(crate) fn pylon_aura_visibility<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    functions: &FunctionFinder<'_, 'e, E>,
+    add_pylon_aura: E::VirtualAddress,
+    pylon_auras_visible: Operand<'e>,
+) -> PylonAuraVisibility<E::VirtualAddress> {
+    let mut result = PylonAuraVisibility {
+        show_pylon_auras: None,
+        refresh_pylon_aura_visibility: None,
+    };
+    let Some(pylon_auras_visible) = pylon_auras_visible.if_memory() else {
+        return result;
+    };
+    let pylon_auras_visible = pylon_auras_visible.address();
+    let mut checked = bumpvec_with_capacity(8, &actx.bump);
+    for func in pylon_aura_func_callers(
+        actx,
+        functions,
+        add_pylon_aura,
+        add_pylon_aura,
+        pylon_auras_visible,
+    ) {
+        if checked.contains(&func.entry) {
+            continue;
+        }
+        checked.push(func.entry);
+        if func.sets_visible && !func.clears_visible && !func.creates_aura {
+            single_result_assign(Some(func.entry), &mut result.show_pylon_auras);
+        } else if func.clears_visible {
+            single_result_assign(Some(func.entry), &mut result.refresh_pylon_aura_visibility);
+        }
+    }
+    if result.refresh_pylon_aura_visibility.is_none() {
+        if let Some(show) = result.show_pylon_auras {
+            for func in pylon_aura_func_callers(
+                actx,
+                functions,
+                show,
+                add_pylon_aura,
+                pylon_auras_visible,
+            ) {
+                if func.clears_visible {
+                    single_result_assign(
+                        Some(func.entry),
+                        &mut result.refresh_pylon_aura_visibility,
+                    );
+                }
+            }
+        }
+    }
+    result
+}
+
+struct PylonAuraFunc<Va: VirtualAddress> {
+    entry: Va,
+    creates_aura: bool,
+    sets_visible: bool,
+    clears_visible: bool,
+}
+
+/// Analyzes functions calling `callee`, other than add_pylon_aura.
+fn pylon_aura_func_callers<'acx, 'e, E: ExecutionState<'e>>(
+    actx: &'acx AnalysisCtx<'e, E>,
+    functions: &FunctionFinder<'_, 'e, E>,
+    callee: E::VirtualAddress,
+    add_pylon_aura: E::VirtualAddress,
+    pylon_auras_visible: (Operand<'e>, u64),
+) -> BumpVec<'acx, PylonAuraFunc<E::VirtualAddress>> {
+    let binary = actx.binary;
+    let ctx = actx.ctx;
+    let funcs = functions.functions();
+    let callers = functions.find_callers(actx, callee);
+    let mut result = bumpvec_with_capacity(callers.len(), &actx.bump);
+    for caller in callers {
+        let new = entry_of_until(binary, &funcs, caller, |entry| {
+            if entry == add_pylon_aura {
+                return EntryOf::Stop;
+            }
+            let mut analyzer = PylonAuraVisibilityAnalyzer::<E> {
+                callee,
+                call_address: caller,
+                pylon_auras_visible,
+                reached_call: false,
+                creates_aura: false,
+                sets_visible: false,
+                clears_visible: false,
+            };
+            let mut analysis = FuncAnalysis::new(binary, ctx, entry);
+            analysis.analyze(&mut analyzer);
+            if analyzer.reached_call {
+                EntryOf::Ok((
+                    analyzer.creates_aura,
+                    analyzer.sets_visible,
+                    analyzer.clears_visible,
+                ))
+            } else {
+                EntryOf::Retry
+            }
+        }).into_option_with_entry();
+        if let Some((entry, (creates_aura, sets_visible, clears_visible))) = new {
+            result.push(PylonAuraFunc {
+                entry,
+                creates_aura,
+                sets_visible,
+                clears_visible,
+            });
+        }
+    }
+    result
+}
+
+struct PylonAuraVisibilityAnalyzer<'e, E: ExecutionState<'e>> {
+    callee: E::VirtualAddress,
+    call_address: E::VirtualAddress,
+    pylon_auras_visible: (Operand<'e>, u64),
+    reached_call: bool,
+    creates_aura: bool,
+    sets_visible: bool,
+    clears_visible: bool,
+}
+
+impl<'e, E: ExecutionState<'e>> analysis::Analyzer<'e> for PylonAuraVisibilityAnalyzer<'e, E> {
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        match *op {
+            Operation::Call(dest) => {
+                if ctrl.instruction_contains_address(self.call_address) &&
+                    ctrl.resolve_va(dest) == Some(self.callee)
+                {
+                    self.reached_call = true;
+                }
+                if ctrl.resolve_arg(0).if_constant() == Some(0x141) {
+                    self.creates_aura = true;
+                }
+            }
+            Operation::Move(DestOperand::Memory(ref mem), value) => {
+                let mem = ctrl.resolve_mem(mem);
+                if mem.address() == self.pylon_auras_visible {
+                    match ctrl.resolve(value).if_constant() {
+                        Some(0) => self.clears_visible = true,
+                        Some(1) => self.sets_visible = true,
+                        _ => (),
+                    }
+                }
+            }
+            _ => (),
         }
     }
 }

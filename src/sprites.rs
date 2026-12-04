@@ -1157,3 +1157,250 @@ impl<'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for SpriteUnitMapAnalyzer<'e
         }
     }
 }
+
+/// Finds destroy_sprite(sprite), which frees the sprite's images, unlinks it from its
+/// sprite_hlines row and puts it back to the free sprite list.
+///
+/// destroy_sprite is the function that starts by freeing the images in its argument's image
+/// list (passing `sprite.first_image` to free_image), which separates it from the other
+/// functions taking a sprite below. It is looked for in calls made by
+/// - duplicate_sprite, which takes the clone from the head of the free sprite list and
+///   destroys it again if allocating an image for it fails. Other functions it passes the
+///   clone to are the free list and hline list helpers, sprite initialization and the hline
+///   index function. Older builds inline destroy_sprite there.
+/// - the function stepping fow sprites, found by it moving the fow sprite to the free fow
+///   sprite list. It destroys `fow.sprite` before that.
+/// - functions using first_pylon. The function clearing pylon state before saving destroys
+///   `pylon.pylon_aura` while unlinking pylons from the list.
+/// For the last two, callees taking a field of any struct are checked, so the callee also
+/// has to be seen putting the sprite to the free sprite list, and the function it passes
+/// the images to has to put the image to the free image list. (Some builds have a function
+/// that removes images with iscript-aware code and frees the sprite once it has no
+/// images left.) Newer builds hide those parts behind anti-tamper code, but
+/// duplicate_sprite calls destroy_sprite on those builds.
+pub(crate) fn destroy_sprite<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    functions: &FunctionFinder<'_, 'e, E>,
+    duplicate_sprite: E::VirtualAddress,
+    first_free_sprite: Operand<'e>,
+    first_free_image: Operand<'e>,
+    first_free_fow_sprite: Operand<'e>,
+    first_pylon: Operand<'e>,
+    sprite_size: u32,
+) -> Option<E::VirtualAddress> {
+    let binary = actx.binary;
+    let ctx = actx.ctx;
+    let first_image = E::struct_layouts().sprite_first_overlay(sprite_size)?;
+    let free_sprite_list = first_free_sprite.if_memory()?.address_op(ctx);
+    let free_image_list = first_free_image.if_memory()?.address_op(ctx);
+    let mut analyzer = DestroySpriteAnalyzer::<E> {
+        result: None,
+        candidate: DestroySpriteCandidate::Sprite(first_free_sprite),
+        sprite: ctx.const_0(),
+        image: ctx.const_0(),
+        free_sprite_list,
+        free_image_list,
+        first_image: first_image.into(),
+        inline_depth: 0,
+        inline_call_limit: 0,
+        func_initial_esp: ctx.const_0(),
+        frees_images: false,
+        frees_sprite: false,
+        checked: bumpvec_with_capacity(8, &actx.bump),
+    };
+    let mut analysis = FuncAnalysis::new(binary, ctx, duplicate_sprite);
+    analysis.analyze(&mut analyzer);
+    let mut result = analyzer.result;
+
+    let fields = [
+        (first_free_fow_sprite, E::struct_layouts().unit_sprite()),
+        // Pylon aura is stored in the same unit-specific field as nuke dot sprite
+        (first_pylon, E::struct_layouts().unit_nuke_dot_sprite()),
+    ];
+    for (global, field) in fields {
+        let global = global.if_memory()?.address_op(ctx).if_constant()?;
+        let global = E::VirtualAddress::from_u64(global);
+        let global_refs = functions.find_functions_using_global(actx, global);
+        analyzer.candidate = DestroySpriteCandidate::Field(field);
+        // Callees were checked for the other kind of candidate
+        analyzer.checked.clear();
+        for global_ref in global_refs {
+            analyzer.result = None;
+            let mut analysis = FuncAnalysis::new(binary, ctx, global_ref.func_entry);
+            analysis.analyze(&mut analyzer);
+            if analyzer.result.is_some() {
+                single_result_assign(analyzer.result, &mut result);
+            }
+        }
+    }
+    result
+}
+
+#[derive(Copy, Clone)]
+enum DestroySpriteCandidate<'e> {
+    /// The sprite cloned by duplicate_sprite, read from first_free_sprite
+    Sprite(Operand<'e>),
+    /// `x.field` of any `x`
+    Field(u64),
+}
+
+struct DestroySpriteAnalyzer<'acx, 'e, E: ExecutionState<'e>> {
+    result: Option<E::VirtualAddress>,
+    candidate: DestroySpriteCandidate<'e>,
+    /// Sprite passed to the function being checked.
+    sprite: Operand<'e>,
+    /// Image passed to free_image from the function being checked.
+    image: Operand<'e>,
+    /// Address of first_free_sprite
+    free_sprite_list: Operand<'e>,
+    /// Address of first_free_image
+    free_image_list: Operand<'e>,
+    first_image: u64,
+    inline_depth: u8,
+    inline_call_limit: u8,
+    func_initial_esp: Operand<'e>,
+    frees_images: bool,
+    frees_sprite: bool,
+    checked: BumpVec<'acx, E::VirtualAddress>,
+}
+
+impl<'acx, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
+    DestroySpriteAnalyzer<'acx, 'e, E>
+{
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        if self.inline_depth != 0 {
+            match *op {
+                Operation::Call(dest) => self.check_destroy_sprite_call(ctrl, dest),
+                Operation::Jump { condition, to } => {
+                    let ctx = ctrl.ctx();
+                    // Tail call
+                    if condition == ctx.const_1() &&
+                        ctrl.resolve_register(4) == self.func_initial_esp
+                    {
+                        self.check_destroy_sprite_call(ctrl, to);
+                    }
+                }
+                _ => (),
+            }
+            return;
+        }
+        let Operation::Call(dest) = *op else {
+            return;
+        };
+        // 32-bit passes the sprite in ecx, 64-bit in rcx (Both are register 1)
+        let this = ctrl.resolve_register(1);
+        let arg1 = ctrl.resolve_arg(0);
+        let sprite = match self.candidate {
+            DestroySpriteCandidate::Sprite(cloned) => {
+                [this, arg1].into_iter().find(|&x| x == cloned)
+            }
+            DestroySpriteCandidate::Field(field) => {
+                [this, arg1].into_iter()
+                    .find(|&x| {
+                        ctrl.if_mem_word_offset(x, field)
+                            .is_some_and(|base| base.if_constant().is_none())
+                    })
+            }
+        };
+        let Some(sprite) = sprite else {
+            return;
+        };
+        let Some(dest) = ctrl.resolve_va(dest) else {
+            return;
+        };
+        if self.checked.contains(&dest) {
+            return;
+        }
+        self.checked.push(dest);
+        self.inline_depth = 1;
+        self.inline_call_limit = 3;
+        self.func_initial_esp = ctrl.get_new_esp_for_call();
+        self.frees_images = false;
+        self.frees_sprite = false;
+        self.sprite = sprite;
+        ctrl.analyze_with_current_state(self, dest);
+        self.inline_depth = 0;
+        let ok = match self.candidate {
+            DestroySpriteCandidate::Sprite(..) => self.frees_images,
+            DestroySpriteCandidate::Field(..) => self.frees_images && self.frees_sprite,
+        };
+        if ok {
+            self.result = Some(dest);
+            ctrl.end_analysis();
+        }
+    }
+}
+
+impl<'acx, 'e, E: ExecutionState<'e>> DestroySpriteAnalyzer<'acx, 'e, E> {
+    fn check_destroy_sprite_call(
+        &mut self,
+        ctrl: &mut Control<'e, '_, '_, Self>,
+        dest: Operand<'e>,
+    ) {
+        let this = ctrl.resolve_register(1);
+        let arg1 = ctrl.resolve_arg(0);
+        // list_insert(node, &first_free, &last_free); thiscall on 32-bit.
+        let arg2 = ctrl.resolve_arg(1);
+        if self.inline_depth == 2 {
+            // Inside free_image
+            if this == self.image && (arg1 == self.free_image_list ||
+                arg2 == self.free_image_list)
+            {
+                self.frees_images = true;
+                ctrl.end_analysis();
+            } else if self.inline_call_limit == 0 {
+                ctrl.end_analysis();
+            } else {
+                self.inline_call_limit -= 1;
+            }
+            return;
+        }
+        if !self.frees_images {
+            let first_image = self.first_image;
+            let image = [this, arg1].into_iter()
+                .find(|&x| ctrl.if_mem_word_offset(x, first_image) == Some(self.sprite));
+            if let Some(image) = image {
+                if let DestroySpriteCandidate::Sprite(..) = self.candidate {
+                    self.frees_images = true;
+                    ctrl.end_analysis();
+                    return;
+                }
+                if let Some(dest) = ctrl.resolve_va(dest) {
+                    let call_limit = self.inline_call_limit;
+                    let esp = self.func_initial_esp;
+                    self.image = image;
+                    self.inline_depth = 2;
+                    self.inline_call_limit = 4;
+                    self.func_initial_esp = ctrl.get_new_esp_for_call();
+                    ctrl.analyze_with_current_state(self, dest);
+                    self.inline_depth = 1;
+                    self.inline_call_limit = call_limit;
+                    self.func_initial_esp = esp;
+                }
+                if !self.frees_images {
+                    ctrl.end_analysis();
+                    return;
+                }
+                // Check that the sprite gets added to the free list
+                // (Hline list unlink, free list insert)
+                self.inline_call_limit = 4;
+                return;
+            }
+        } else {
+            if this == self.sprite && (arg1 == self.free_sprite_list ||
+                arg2 == self.free_sprite_list)
+            {
+                self.frees_sprite = true;
+                ctrl.end_analysis();
+                return;
+            }
+        }
+        if self.inline_call_limit == 0 {
+            ctrl.end_analysis();
+        } else {
+            self.inline_call_limit -= 1;
+        }
+    }
+}

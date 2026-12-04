@@ -81,6 +81,7 @@ ctrl_set_timer: 00901470
 damage_unit: 00578a60
 decide_cursor_type: 0065b040
 deserialize_sprites: 00565ae0
+destroy_sprite: 00565a50
 disable_unit: 005a7a90
 dispatch_event_to_dialogs: 008fefe0
 do_attack: 0057da90
@@ -250,6 +251,7 @@ rebuild_selection_visuals_after_save: 005664f0
 receive_storm_turns: 006f9090
 recompute_turn_durations: 006b2de0
 record_turn_sync_slot: 00716910
+refresh_pylon_aura_visibility: 0059ffc0
 refresh_ui: 0075baa0
 remove_from_client_selection: 00593670
 remove_from_selections: 00741db0
@@ -257,6 +259,8 @@ remove_references: 00593760
 render_screen: 008eeaf0
 replay_end: 00728250
 reset_ui_event_handlers: 0068e6d0
+resize_image_pool: 0055d890
+resize_sprite_pool: 00562b80
 reveal_unit_area: 00584be0
 run_dialog: 00900a30
 run_menus: 006c7a80
@@ -292,6 +296,7 @@ show_game_message: 006deb10
 show_info_message_with_sound: 006b5890
 show_mission_glue: 006596a0
 show_portrait: 0075a490
+show_pylon_auras: 005a0590
 show_shield_overlay: 00562960
 show_shield_overlay_for_direction: 00584920
 show_unit: 005847c0

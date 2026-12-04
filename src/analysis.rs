@@ -249,6 +249,13 @@ results! {
         FinishUnitPre => finish_unit_pre => cache_unit_creation,
         FinishUnitPost => finish_unit_post => cache_unit_creation,
         InitSprites => init_sprites => cache_init_sprites,
+        // (count: u32) -> (); cdecl on 32-bit, called by set_limits. Resizes the `images`
+        // vector to `count` images.
+        ResizeImagePool => resize_image_pool => cache_pool_resize_funcs,
+        // (count: u32) -> (); cdecl on 32-bit, called by set_limits. Resizes the `sprites`
+        // vector to `count` sprites, then resizes the two sprite draw buffers (the other
+        // limits.sprites vectors).
+        ResizeSpritePool => resize_sprite_pool => cache_pool_resize_funcs,
         SerializeSprites => serialize_sprites => cache_sprite_serialization,
         DeserializeSprites => deserialize_sprites => cache_sprite_serialization,
         SerializeImages => serialize_images => cache_image_serialization,
@@ -396,11 +403,22 @@ results! {
         GetMouseX => get_mouse_x => cache_mouse_xy,
         GetMouseY => get_mouse_y => cache_mouse_xy,
         AddPylonAura => add_pylon_aura => cache_pylon_aura,
+        // () -> (); creates (with add_pylon_aura) and unhides the auras of the local
+        // player's pylons, then sets pylon_auras_visible = 1.
+        ShowPylonAuras => show_pylon_auras => cache_pylon_aura_visibility,
+        // () -> (); hides every pylon aura, creating missing ones with add_pylon_aura
+        // (inlined on newer builds), then sets pylon_auras_visible = 0.
+        RefreshPylonAuraVisibility => refresh_pylon_aura_visibility =>
+            cache_pylon_aura_visibility,
         SinglePlayerMapEnd => single_player_map_end => cache_sp_map_end,
         SetScmainState => set_scmain_state => cache_sp_map_end_analysis,
         UnlockMission => unlock_mission => cache_sp_map_end_analysis,
         CreateFowSprite => create_fow_sprite => cache_update_unit_visibility,
         DuplicateSprite => duplicate_sprite => cache_update_unit_visibility,
+        // (sprite) -> (); sprite in ecx on 32-bit. Frees the sprite's images with
+        // free_image, unlinks the sprite from its sprite_hlines row and pushes it to the
+        // free sprite list.
+        DestroySprite => destroy_sprite => cache_destroy_sprite,
         InitStatusScreen => init_status_screen,
         StatusScreenEventHandler => status_screen_event_handler => cache_multi_wireframes,
         MinimapDialogEventHandler => minimap_dialog_event_handler => cache_minimap_event_handler,
@@ -3381,6 +3399,10 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
         self.cache_many_op(OperandAnalysis::FirstLoneSprite, |s| s.cache_sprites(actx))
     }
 
+    fn first_free_image(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<Operand<'e>> {
+        self.cache_many_op(OperandAnalysis::FirstFreeImage, |s| s.cache_step_iscript(actx))
+    }
+
     fn first_free_sprite(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<Operand<'e>> {
         self.cache_many_op(OperandAnalysis::FirstFreeSprite, |s| s.cache_sprites(actx))
     }
@@ -3734,6 +3756,29 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
         let result = Rc::new(result);
         self.limits.cache(&result);
         result
+    }
+
+    fn cache_pool_resize_funcs(&mut self, actx: &AnalysisCtx<'e, E>) {
+        use AddressAnalysis::*;
+        self.cache_many(&[ResizeImagePool, ResizeSpritePool], &[], |s| {
+            let limits = s.limits(actx);
+            let set_limits = limits.set_limits?;
+            let image_vectors = limits.arrays.get(0)?
+                .iter()
+                .map(|x| x.0)
+                .collect::<Vec<_>>();
+            let ctx = actx.ctx;
+            let sprite_vector = s.sprite_array(actx)?.0.if_memory()?.address_op(ctx);
+            let is_sprite_limit_vector = limits.arrays.get(1)?
+                .iter()
+                .any(|x| x.0 == sprite_vector);
+            if !is_sprite_limit_vector {
+                return None;
+            }
+            let result =
+                game::pool_resize_funcs(actx, set_limits, &image_vectors, sprite_vector);
+            Some(([result.resize_image_pool, result.resize_sprite_pool], []))
+        })
     }
 
     fn cache_font_render(&mut self, actx: &AnalysisCtx<'e, E>) {
@@ -5198,6 +5243,30 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
         })
     }
 
+    fn add_pylon_aura(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<E::VirtualAddress> {
+        self.cache_many_addr(AddressAnalysis::AddPylonAura, |s| s.cache_pylon_aura(actx))
+    }
+
+    fn first_pylon(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<Operand<'e>> {
+        self.cache_many_op(OperandAnalysis::FirstPylon, |s| s.cache_pylon_aura(actx))
+    }
+
+    fn pylon_auras_visible(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<Operand<'e>> {
+        self.cache_many_op(OperandAnalysis::PylonAurasVisible, |s| s.cache_pylon_aura(actx))
+    }
+
+    fn cache_pylon_aura_visibility(&mut self, actx: &AnalysisCtx<'e, E>) {
+        use AddressAnalysis::*;
+        self.cache_many(&[ShowPylonAuras, RefreshPylonAuraVisibility], &[], |s| {
+            let add_pylon_aura = s.add_pylon_aura(actx)?;
+            let pylon_auras_visible = s.pylon_auras_visible(actx)?;
+            let funcs = s.function_finder();
+            let result =
+                units::pylon_aura_visibility(actx, &funcs, add_pylon_aura, pylon_auras_visible);
+            Some(([result.show_pylon_auras, result.refresh_pylon_aura_visibility], []))
+        })
+    }
+
     fn cache_sp_map_end(&mut self, actx: &AnalysisCtx<'e, E>) {
         use AddressAnalysis::*;
         use OperandAnalysis::*;
@@ -5261,6 +5330,35 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
                 result.last_free_selection_circle, result.unit_skin_map, result.sprite_skin_map],
             ))
         })
+    }
+
+    fn duplicate_sprite(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<E::VirtualAddress> {
+        self.cache_many_addr(
+            AddressAnalysis::DuplicateSprite,
+            |s| s.cache_update_unit_visibility(actx),
+        )
+    }
+
+    fn cache_destroy_sprite(&mut self, actx: &AnalysisCtx<'e, E>) {
+        self.cache_single_address(AddressAnalysis::DestroySprite, |s| {
+            let duplicate_sprite = s.duplicate_sprite(actx)?;
+            let first_free_sprite = s.first_free_sprite(actx)?;
+            let first_free_image = s.first_free_image(actx)?;
+            let first_free_fow_sprite = s.first_free_fow_sprite(actx)?;
+            let first_pylon = s.first_pylon(actx)?;
+            let sprite_size = s.sprite_array(actx)?.1;
+            let funcs = s.function_finder();
+            sprites::destroy_sprite(
+                actx,
+                &funcs,
+                duplicate_sprite,
+                first_free_sprite,
+                first_free_image,
+                first_free_fow_sprite,
+                first_pylon,
+                sprite_size,
+            )
+        });
     }
 
     fn first_free_selection_circle(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<Operand<'e>> {
