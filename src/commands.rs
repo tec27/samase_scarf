@@ -80,6 +80,11 @@ pub(crate) struct Morph<Va: VirtualAddressTrait> {
     pub prepare_build_unit: Option<Va>,
 }
 
+pub(crate) struct CommandRequirementChecks<Va: VirtualAddressTrait> {
+    pub check_order_requirements: Option<Va>,
+    pub check_tech_use_requirements: Option<Va>,
+}
+
 pub(crate) struct Colors<'e> {
     pub use_rgb: Option<Operand<'e>>,
     pub rgb_colors: Option<Operand<'e>>,
@@ -3008,6 +3013,199 @@ impl<'a, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for MorphAnalyzer<'a, 'e
             }
         }
     }
+}
+
+/// Finds `check_order_requirements(order_id, player, unit)` and
+/// `check_tech_use_requirements(tech_id, player, unit)`, which return 1 when `player`
+/// may make `unit` use the order / tech.
+///
+/// The stop command (0x1a) loops through the command user's selection and calls
+/// `check_order_requirements(1 (Stop), command_user, unit)` for each unit, issuing the
+/// order only if it returned 1. The burrow command (0x2c) does the same with
+/// `check_tech_use_requirements(0xb (Burrowing), command_user, unit)`.
+/// Both functions end by passing their dat requirements to `check_dat_requirements`,
+/// which is required from the called function to tell it apart from any other function
+/// called like that.
+pub(crate) fn command_requirement_checks<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    process_commands: E::VirtualAddress,
+    process_commands_switch: &CompleteSwitch<'e>,
+    command_user: Operand<'e>,
+    check_dat_requirements: E::VirtualAddress,
+) -> CommandRequirementChecks<E::VirtualAddress> {
+    let find = |command_id, first_arg| {
+        find_command_requirement_check(
+            actx,
+            process_commands,
+            process_commands_switch,
+            command_user,
+            check_dat_requirements,
+            command_id,
+            first_arg,
+        )
+    };
+    CommandRequirementChecks {
+        check_order_requirements: find(0x1a, 0x1),
+        check_tech_use_requirements: find(0x2c, 0xb),
+    }
+}
+
+fn find_command_requirement_check<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    process_commands: E::VirtualAddress,
+    process_commands_switch: &CompleteSwitch<'e>,
+    command_user: Operand<'e>,
+    check_dat_requirements: E::VirtualAddress,
+    command_id: u32,
+    first_arg: u64,
+) -> Option<E::VirtualAddress> {
+    let binary = actx.binary;
+    let ctx = actx.ctx;
+
+    let branch = process_commands_switch.branch(binary, ctx, command_id)?;
+    let mut analyzer = CommandRequirementCheckAnalyzer::<E> {
+        result: None,
+        before_switch: true,
+        inline_depth: 0,
+        branch,
+        first_arg,
+        command_user,
+        check_dat_requirements,
+        candidate: None,
+        arg_cache: &actx.arg_cache,
+    };
+    let mut exec_state = E::initial_state(ctx, binary);
+    // Set arg3 to 1 so the replay-specific switch will be skipped
+    exec_state.move_resolved(
+        &DestOperand::from_oper(actx.arg_cache.on_entry(2)),
+        ctx.const_1(),
+    );
+    let mut analysis =
+        FuncAnalysis::custom_state(binary, ctx, process_commands, exec_state, Default::default());
+    analysis.analyze(&mut analyzer);
+    analyzer.result
+}
+
+struct CommandRequirementCheckAnalyzer<'a, 'e, E: ExecutionState<'e>> {
+    result: Option<E::VirtualAddress>,
+    before_switch: bool,
+    inline_depth: u8,
+    branch: E::VirtualAddress,
+    first_arg: u64,
+    command_user: Operand<'e>,
+    check_dat_requirements: E::VirtualAddress,
+    /// Function whose return value is `Custom(0)`, until the next jump.
+    candidate: Option<E::VirtualAddress>,
+    arg_cache: &'a ArgCache<'e, E>,
+}
+
+impl<'a, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
+    CommandRequirementCheckAnalyzer<'a, 'e, E>
+{
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        if self.before_switch {
+            if let Operation::Jump { to, .. } = *op {
+                if to.if_constant().is_none() {
+                    self.before_switch = false;
+                    ctrl.clear_all_branches();
+                    ctrl.continue_at_address(self.branch);
+                }
+            } else if let Operation::Call(..) = *op {
+                ctrl.check_stack_probe();
+            }
+            return;
+        }
+        match *op {
+            Operation::Call(dest) => {
+                self.candidate = None;
+                let Some(dest) = ctrl.resolve_va(dest) else { return };
+                let ctx = ctrl.ctx();
+                let arg1 = ctrl.resolve_arg_u16(0);
+                if arg1.if_constant() == Some(self.first_arg) {
+                    let arg2 = ctrl.resolve_arg(1);
+                    let is_command_user = arg2.unwrap_and_mask().if_memory()
+                        .zip(self.command_user.if_memory())
+                        .filter(|(a, b)| a.address() == b.address())
+                        .is_some();
+                    if is_command_user {
+                        self.candidate = Some(dest);
+                        ctrl.do_call_with_result(ctx.custom(0));
+                    }
+                } else if self.inline_depth == 0 {
+                    // The command may be handled in a separate function taking the
+                    // command data.
+                    if ctrl.resolve_arg(0) == self.arg_cache.on_entry(0) {
+                        self.inline_depth = 1;
+                        ctrl.analyze_with_current_state(self, dest);
+                        self.inline_depth = 0;
+                        ctrl.end_analysis();
+                    }
+                }
+            }
+            Operation::Jump { condition, to } => {
+                if let Some(candidate) = self.candidate.take() {
+                    let condition = ctrl.resolve(condition);
+                    let ctx = ctrl.ctx();
+                    let compares_result_to_1 = condition.if_arithmetic_eq_neq()
+                        .filter(|&(l, r, _)| {
+                            r == ctx.const_1() && l.unwrap_and_mask().if_custom() == Some(0)
+                        })
+                        .is_some();
+                    let check_dat_requirements = self.check_dat_requirements;
+                    if compares_result_to_1 &&
+                        calls_function::<E>(ctrl.binary(), ctx, candidate, check_dat_requirements)
+                    {
+                        self.result = Some(candidate);
+                        ctrl.end_analysis();
+                        return;
+                    }
+                }
+                if to.if_constant().is_none() {
+                    ctrl.end_branch();
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+/// Returns true if `func` calls or tail calls `target`.
+fn calls_function<'e, E: ExecutionState<'e>>(
+    binary: &'e scarf::BinaryFile<E::VirtualAddress>,
+    ctx: OperandCtx<'e>,
+    func: E::VirtualAddress,
+    target: E::VirtualAddress,
+) -> bool {
+    struct Analyzer<'e, E: ExecutionState<'e>> {
+        target: E::VirtualAddress,
+        found: bool,
+    }
+
+    impl<'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for Analyzer<'e, E> {
+        type State = analysis::DefaultState;
+        type Exec = E;
+        fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+            let dest = match *op {
+                Operation::Call(dest) => dest,
+                Operation::Jump { to, .. } => to,
+                _ => return,
+            };
+            if ctrl.resolve_va(dest) == Some(self.target) {
+                self.found = true;
+                ctrl.end_analysis();
+            }
+        }
+    }
+
+    let mut analyzer = Analyzer::<E> {
+        target,
+        found: false,
+    };
+    let mut analysis = FuncAnalysis::new(binary, ctx, func);
+    analysis.analyze(&mut analyzer);
+    analyzer.found
 }
 
 pub(crate) struct SaveReplayFuncs<Va: VirtualAddressTrait> {

@@ -53,9 +53,11 @@ change_ai_region_state: 005db300
 check_cached_resources: 005fe6c0
 check_dat_requirements: 00510c00
 check_fow_order_targeting: 00574500
+check_order_requirements: 005111f0
 check_order_targeting: 005745b0
 check_resources_for_building: 005fe5c0
 check_tech_targeting: 00586a90
+check_tech_use_requirements: 005115b0
 check_unit_requirements: 005e45a0
 check_unit_resources_and_supply: 005fe7e0
 check_weapon_targeting_flags: 00560c40

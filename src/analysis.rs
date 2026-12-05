@@ -632,6 +632,13 @@ results! {
         SimpleFileMatchCallback => simple_file_match_callback => cache_find_file_with_crc,
         StartCloaking => start_cloaking => cache_cloak_command,
         PrepareBuildUnit => prepare_build_unit => cache_morph_command,
+        // a1 order_id, a2 player, a3 unit; returns 1 if player can give the order to unit.
+        // cdecl on 32-bit.
+        CheckOrderRequirements => check_order_requirements => cache_command_requirement_checks,
+        // a1 tech_id, a2 player, a3 unit; returns 1 if player can make unit use the tech.
+        // cdecl on 32-bit.
+        CheckTechUseRequirements => check_tech_use_requirements =>
+            cache_command_requirement_checks,
         // a1 player, a2 unit_id, a3 check_supply, a4 show_error
         // Caches the unit's costs for the player in cached_mineral_costs / cached_gas_costs
         // (and cached_supply_costs if check_supply) before checking them.
@@ -6588,6 +6595,24 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
             let switch = s.process_commands_switch(actx)?;
             let result = commands::morph(actx, process_commands, &switch);
             Some(([result.prepare_build_unit], []))
+        })
+    }
+
+    fn cache_command_requirement_checks(&mut self, actx: &AnalysisCtx<'e, E>) {
+        use AddressAnalysis::*;
+        self.cache_many(&[CheckOrderRequirements, CheckTechUseRequirements], &[], |s| {
+            let process_commands = s.process_commands(actx)?;
+            let switch = s.process_commands_switch(actx)?;
+            let command_user = s.command_user(actx)?;
+            let check_dat_requirements = s.check_dat_requirements(actx)?;
+            let result = commands::command_requirement_checks(
+                actx,
+                process_commands,
+                &switch,
+                command_user,
+                check_dat_requirements,
+            );
+            Some(([result.check_order_requirements, result.check_tech_use_requirements], []))
         })
     }
 

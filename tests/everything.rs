@@ -1539,12 +1539,17 @@ fn everything_12310g() {
         assert_eq!(analysis.set_follow_unit().unwrap().0, 0x748e80);
         assert_eq!(analysis.follow_unit_unique_id().unwrap(), ctx.mem32c(0x11a426c));
         assert_eq!(analysis.follow_view_active().unwrap(), ctx.mem8c(0x11a4270));
+        assert_eq!(analysis.check_order_requirements().unwrap().0, 0x534700);
+        assert_eq!(analysis.check_tech_use_requirements().unwrap().0, 0x534aa0);
     });
     test_with_extra_checks_64(Path::new("12310g.exe"), |ctx, analysis| {
         assert_eq!(analysis.game_screen_rclick().unwrap().0, 0x1403b1490);
         assert_eq!(analysis.set_follow_unit().unwrap().0, 0x1403a4cc0);
         assert_eq!(analysis.follow_unit_unique_id().unwrap(), ctx.mem32c(0x1410954f4));
         assert_eq!(analysis.follow_view_active().unwrap(), ctx.mem8c(0x1410954f8));
+        assert_eq!(analysis.check_dat_requirements().unwrap().0, 0x14014f1c0);
+        assert_eq!(analysis.check_order_requirements().unwrap().0, 0x14014f750);
+        assert_eq!(analysis.check_tech_use_requirements().unwrap().0, 0x14014fb20);
     });
 }
 
