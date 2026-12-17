@@ -742,6 +742,12 @@ results! {
         // logic. Not found on builds before 1.22.1, which inline it.
         SetSpriteSelectionFlashTimer => set_sprite_selection_flash_timer =>
             cache_rclick_feedback,
+        // (elapsed_ms: u32) -> (); cdecl on 32-bit. Called once per game logic frame with
+        // the frame delay of the current game speed in milliseconds. elapsed_ms is only
+        // used to count down player_trigger_wait_timers (here or in a function this calls).
+        // Also counts down trigger_execution_timer, and runs every player's triggers when it
+        // expires.
+        StepTriggers => step_triggers => cache_step_triggers,
         // () -> (); opens the defeat dialog (lmission). Called from step_triggers every
         // time trigger_result_check_timer expires while the local player's victory state is 2.
         // Not found on builds before 1.21.2.
@@ -4413,6 +4419,11 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
         });
     }
 
+    fn cache_step_triggers(&mut self, actx: &AnalysisCtx<'e, E>) {
+        use AddressAnalysis::StepTriggers;
+        self.cache_single_address(StepTriggers, |s| s.run_triggers(actx).step_triggers);
+    }
+
     fn cache_step_triggers_state(&mut self, actx: &AnalysisCtx<'e, E>) {
         use AddressAnalysis::*;
         use OperandAnalysis::*;
@@ -4422,7 +4433,10 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
                 PlayerTriggerWaitActiveFlags, PlayerTriggerWaitTimers,
                 PlayerTriggerVictoryStates, PlayerTriggerActiveFlags, TriggerResultCheckTimer],
             |s| {
-                let step_triggers = s.run_triggers(actx).step_triggers?;
+                let step_triggers = s.cache_many_addr(
+                    StepTriggers,
+                    |s| s.cache_step_triggers(actx),
+                )?;
                 let trigger_execution_timer = s.cache_many_op(
                     TriggerExecutionTimer,
                     |s| s.cache_trigger_execution_timer(actx),

@@ -344,6 +344,7 @@ step_objects: 006736e0
 step_order: 005ac510
 step_replay_commands: 006d11c0
 step_train: 0055d170
+step_triggers: 007379e0
 step_unit_movement: 00593db0
 step_unit_timers: 005ad3d0
 stop_creep_disappearing_at_building: 00730140
