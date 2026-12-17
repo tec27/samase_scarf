@@ -639,6 +639,11 @@ results! {
         // cdecl on 32-bit.
         CheckTechUseRequirements => check_tech_use_requirements =>
             cache_command_requirement_checks,
+        // No arguments; returns the next unit of the unique_command_user's selection, or null
+        // once all 12 slots have been returned. Removes dying units from selections and skips
+        // them. The position is a global u8 that callers set to 0 before the first call.
+        NextCommandSelectedUnit => next_command_selected_unit =>
+            cache_command_requirement_checks,
         // a1 player, a2 unit_id, a3 check_supply, a4 show_error
         // Caches the unit's costs for the player in cached_mineral_costs / cached_gas_costs
         // (and cached_supply_costs if check_supply) before checking them.
@@ -2720,6 +2725,10 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
 
     fn selections(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<Operand<'e>> {
         self.cache_many_op(OperandAnalysis::Selections, |s| s.cache_selections(actx))
+    }
+
+    fn unique_command_user(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<Operand<'e>> {
+        self.cache_many_op(OperandAnalysis::UniqueCommandUser, |s| s.cache_selections(actx))
     }
 
     fn cache_local_selection(&mut self, actx: &AnalysisCtx<'e, E>) {
@@ -6600,19 +6609,29 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
 
     fn cache_command_requirement_checks(&mut self, actx: &AnalysisCtx<'e, E>) {
         use AddressAnalysis::*;
-        self.cache_many(&[CheckOrderRequirements, CheckTechUseRequirements], &[], |s| {
+        self.cache_many(&[
+            CheckOrderRequirements,
+            CheckTechUseRequirements,
+            NextCommandSelectedUnit,
+        ], &[], |s| {
             let process_commands = s.process_commands(actx)?;
             let switch = s.process_commands_switch(actx)?;
             let command_user = s.command_user(actx)?;
             let check_dat_requirements = s.check_dat_requirements(actx)?;
+            let selections = s.selections(actx).zip(s.unique_command_user(actx));
             let result = commands::command_requirement_checks(
                 actx,
                 process_commands,
                 &switch,
                 command_user,
                 check_dat_requirements,
+                selections,
             );
-            Some(([result.check_order_requirements, result.check_tech_use_requirements], []))
+            Some(([
+                result.check_order_requirements,
+                result.check_tech_use_requirements,
+                result.next_command_selected_unit,
+            ], []))
         })
     }
 

@@ -214,6 +214,7 @@ move_sprite: 14019cb30
 move_unit: 1401ff5d0
 net_format_turn_rate: 14039fff0
 net_player_count: 1403a9d90
+next_command_selected_unit: 1403f2390
 observer_ui_finish_research_or_upgrade: 14025c3d0
 observer_ui_remove_building_unit_record: 14025c2e0
 observer_ui_track_building_unit: 14025b900

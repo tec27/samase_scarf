@@ -1541,6 +1541,7 @@ fn everything_12310g() {
         assert_eq!(analysis.follow_view_active().unwrap(), ctx.mem8c(0x11a4270));
         assert_eq!(analysis.check_order_requirements().unwrap().0, 0x534700);
         assert_eq!(analysis.check_tech_use_requirements().unwrap().0, 0x534aa0);
+        assert_eq!(analysis.next_command_selected_unit().unwrap().0, 0x776aa0);
     });
     test_with_extra_checks_64(Path::new("12310g.exe"), |ctx, analysis| {
         assert_eq!(analysis.game_screen_rclick().unwrap().0, 0x1403b1490);
@@ -1550,6 +1551,7 @@ fn everything_12310g() {
         assert_eq!(analysis.check_dat_requirements().unwrap().0, 0x14014f1c0);
         assert_eq!(analysis.check_order_requirements().unwrap().0, 0x14014f750);
         assert_eq!(analysis.check_tech_use_requirements().unwrap().0, 0x14014fb20);
+        assert_eq!(analysis.next_command_selected_unit().unwrap().0, 0x1403d8800);
     });
 }
 
