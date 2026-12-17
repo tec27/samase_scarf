@@ -389,6 +389,7 @@ unit_update_speed_iscript: 005ad080
 unit_update_strength: 0063ab00
 unit_was_hit: 0058fe80
 unlock_mission: 00795360
+update_and_draw_particles: 00aae320
 update_attack_target: 0058a910
 update_building_placement_state: 0066e570
 update_cloak_state: 005b3360

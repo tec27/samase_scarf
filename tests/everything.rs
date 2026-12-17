@@ -1542,6 +1542,7 @@ fn everything_12310g() {
         assert_eq!(analysis.check_order_requirements().unwrap().0, 0x534700);
         assert_eq!(analysis.check_tech_use_requirements().unwrap().0, 0x534aa0);
         assert_eq!(analysis.next_command_selected_unit().unwrap().0, 0x776aa0);
+        assert_eq!(analysis.update_and_draw_particles().unwrap().0, 0xa96870);
     });
     test_with_extra_checks_64(Path::new("12310g.exe"), |ctx, analysis| {
         assert_eq!(analysis.game_screen_rclick().unwrap().0, 0x1403b1490);
@@ -1552,6 +1553,7 @@ fn everything_12310g() {
         assert_eq!(analysis.check_order_requirements().unwrap().0, 0x14014f750);
         assert_eq!(analysis.check_tech_use_requirements().unwrap().0, 0x14014fb20);
         assert_eq!(analysis.next_command_selected_unit().unwrap().0, 0x1403d8800);
+        assert_eq!(analysis.update_and_draw_particles().unwrap().0, 0x1407959c0);
     });
 }
 
@@ -1662,6 +1664,8 @@ fn test_nongeneric<'e, E: ExecutionState<'e>>(
                 if version < (1, 22, 0, b'a') => continue,
             // Older builds have fixed size image and sprite arrays
             ResizeImagePool | ResizeSpritePool if version < (1, 21, 0, b'a') => continue,
+            // UI particles were added in 1.20.10
+            UpdateAndDrawParticles if version < (1, 20, 10, b'a') => continue,
             _ => (),
         }
         assert!(result.is_some(), "Missing {}", addr.name());

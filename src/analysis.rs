@@ -773,6 +773,10 @@ results! {
         PushRendererModeOverride => push_renderer_mode_override => cache_software_cursor,
         // () -> (); undoes the latest push_renderer_mode_override.
         PopRendererModeOverride => pop_renderer_mode_override => cache_software_cursor,
+        // () -> (); updates the UI particle emitters (sparkles of animated console skins)
+        // and draws the particles. draw_graphic_layers calls it after its callbacks.
+        // Doesn't exist before 1.20.10.
+        UpdateAndDrawParticles => update_and_draw_particles,
         // (x: i32, y: i32) -> (); cdecl on 32-bit. Clamps x to [0, screen_scroll_max_x] and
         // y to [0, screen_scroll_max_y], and sets screen_x / screen_y to them.
         // move_screen calls this unless smooth scrolling or following another player's
@@ -1959,6 +1963,10 @@ impl<'e, E: ExecutionState<'e>> Analysis<'e, E> {
 
     pub fn draw_graphic_layers(&mut self) -> Option<E::VirtualAddress> {
         self.enter(AnalysisCache::draw_graphic_layers)
+    }
+
+    pub fn update_and_draw_particles(&mut self) -> Option<E::VirtualAddress> {
+        self.enter(AnalysisCache::update_and_draw_particles)
     }
 
     pub fn prism_vertex_shaders(&mut self) -> Rc<Vec<E::VirtualAddress>> {
@@ -3890,6 +3898,15 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
     fn draw_graphic_layers(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<E::VirtualAddress> {
         self.cache_single_address(AddressAnalysis::DrawGraphicLayers, |s| {
             dialog::draw_graphic_layers(actx, s.graphic_layers(actx)?, &s.function_finder())
+        })
+    }
+
+    fn update_and_draw_particles(
+        &mut self,
+        actx: &AnalysisCtx<'e, E>,
+    ) -> Option<E::VirtualAddress> {
+        self.cache_single_address(AddressAnalysis::UpdateAndDrawParticles, |s| {
+            renderer::update_and_draw_particles(actx, s.draw_graphic_layers(actx)?)
         })
     }
 

@@ -1435,6 +1435,221 @@ impl<'acx, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
     }
 }
 
+pub(crate) fn update_and_draw_particles<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    draw_graphic_layers: E::VirtualAddress,
+) -> Option<E::VirtualAddress> {
+    // draw_graphic_layers(callbacks, callback_count, ...) starts with
+    //  for i in 0..callback_count { callbacks[i]() }
+    //  update_and_draw_particles();
+    //  if global != 0 {
+    //      active_ui_draw_surface = &ui_draw_surface;
+    //      for layer in graphic_layers.rev() { ... }
+    //      ...
+    //  }
+    // and update_and_draw_particles is
+    //  update_particle_emitters();
+    //  draw_particles(); // Tail call
+    // update_particle_emitters clamps the frame's time step to at most 0.1 seconds.
+    //
+    // Builds without UI particles don't have the function, so the first call made before
+    // the active_ui_draw_surface store is accepted only if it has that exact shape, and
+    // its first callee uses 0.1f.
+    let binary = actx.binary;
+    let ctx = actx.ctx;
+    let mut analyzer = DrawGraphicLayersStart::<E> {
+        callbacks: actx.arg_cache.on_entry(0),
+        callback_call_seen: false,
+        first_call: None,
+    };
+    let mut analysis = FuncAnalysis::new(binary, ctx, draw_graphic_layers);
+    analysis.analyze(&mut analyzer);
+    if !analyzer.callback_call_seen {
+        return None;
+    }
+    let candidate = analyzer.first_call?;
+    let (update, draw) = call_then_tail_call(actx, candidate)?;
+    if update == draw || update == draw_graphic_layers || draw == draw_graphic_layers {
+        return None;
+    }
+    // 0.1f
+    if !uses_f32_constant(actx, update, 0x3dcc_cccd) {
+        return None;
+    }
+    Some(candidate)
+}
+
+struct DrawGraphicLayersStart<'e, E: ExecutionState<'e>> {
+    callbacks: Operand<'e>,
+    /// Set once a call through `callbacks[i]` is seen.
+    callback_call_seen: bool,
+    /// First direct call made before a nonzero constant is stored to a global.
+    first_call: Option<E::VirtualAddress>,
+}
+
+impl<'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for DrawGraphicLayersStart<'e, E> {
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        match *op {
+            Operation::Call(dest) => {
+                if let Some(dest) = ctrl.resolve_va(dest) {
+                    if self.first_call.is_none() {
+                        self.first_call = Some(dest);
+                    }
+                } else {
+                    let dest = ctrl.resolve(dest);
+                    let is_callback = dest.if_memory()
+                        .filter(|mem| mem.size == E::WORD_SIZE)
+                        .is_some_and(|mem| mem.address().0.iter().any(|x| x == self.callbacks));
+                    if is_callback {
+                        self.callback_call_seen = true;
+                    }
+                }
+            }
+            Operation::Move(DestOperand::Memory(ref mem), value) => {
+                if mem.size != E::WORD_SIZE {
+                    return;
+                }
+                let dest = ctrl.resolve_mem(mem);
+                if !dest.is_global() {
+                    return;
+                }
+                if ctrl.resolve(value).if_constant().is_some_and(|c| c != 0) {
+                    ctrl.end_branch();
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+/// If `func` takes no arguments and only calls one function and then tail calls
+/// another, returns `(called, tail_called)`.
+fn call_then_tail_call<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    func: E::VirtualAddress,
+) -> Option<(E::VirtualAddress, E::VirtualAddress)> {
+    struct Analyzer<'e, E: ExecutionState<'e>> {
+        entry: E::VirtualAddress,
+        call: Option<E::VirtualAddress>,
+        result: Option<(E::VirtualAddress, E::VirtualAddress)>,
+        phantom: std::marker::PhantomData<&'e ()>,
+    }
+
+    impl<'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for Analyzer<'e, E> {
+        type State = analysis::DefaultState;
+        type Exec = E;
+        fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+            if ctrl.address() >= self.entry + 0x20 {
+                ctrl.end_analysis();
+                return;
+            }
+            match *op {
+                Operation::Move(ref dest, _) => {
+                    // Allow only flags and stack pointer adjustment; anything else
+                    // would be setting up arguments or doing work of its own.
+                    let ok = match *dest {
+                        DestOperand::Arch(arch) => {
+                            arch.if_x86_flag().is_some() ||
+                                arch.if_register() == Some(4) ||
+                                arch.if_x86_register_32() == Some(4)
+                        }
+                        DestOperand::Memory(..) => false,
+                    };
+                    if !ok {
+                        ctrl.end_analysis();
+                    }
+                }
+                Operation::Call(dest) => {
+                    if self.call.is_some() {
+                        ctrl.end_analysis();
+                        return;
+                    }
+                    match ctrl.resolve_va(dest) {
+                        Some(dest) => self.call = Some(dest),
+                        None => ctrl.end_analysis(),
+                    }
+                }
+                Operation::Jump { condition, to } => {
+                    let ctx = ctrl.ctx();
+                    let tail_call = self.call
+                        .filter(|_| condition == ctx.const_1())
+                        .zip(ctrl.resolve_va(to))
+                        .filter(|&(_, to)| to < self.entry || to >= self.entry + 0x20);
+                    self.result = tail_call;
+                    ctrl.end_analysis();
+                }
+                Operation::SetFlags(..) | Operation::Freeze | Operation::Unfreeze => (),
+                _ => {
+                    ctrl.end_analysis();
+                }
+            }
+        }
+    }
+
+    let mut analyzer = Analyzer::<E> {
+        entry: func,
+        call: None,
+        result: None,
+        phantom: Default::default(),
+    };
+    let mut analysis = FuncAnalysis::new(actx.binary, actx.ctx, func);
+    analysis.analyze(&mut analyzer);
+    analyzer.result
+}
+
+/// Returns true if `func` reads f32 `value` from .rdata or uses it as an immediate.
+fn uses_f32_constant<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    func: E::VirtualAddress,
+    value: u32,
+) -> bool {
+    struct Analyzer<'a, 'e, E: ExecutionState<'e>> {
+        rdata: &'a BinarySection<E::VirtualAddress>,
+        value: u32,
+        found: bool,
+        phantom: std::marker::PhantomData<&'e ()>,
+    }
+
+    impl<'a, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for Analyzer<'a, 'e, E> {
+        type State = analysis::DefaultState;
+        type Exec = E;
+        fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+            let (a, b) = match *op {
+                Operation::Move(_, value) => (value, None),
+                // minss
+                Operation::ConditionalMove(_, value, condition) => (value, Some(condition)),
+                Operation::SetFlags(ref arith) => (arith.left, Some(arith.right)),
+                _ => return,
+            };
+            let found = Some(a).into_iter().chain(b).any(|op| {
+                ctrl.resolve(op).iter().any(|x| {
+                    if x.if_mem32().is_some() {
+                        resolve_rdata_const(x, self.rdata) == Some(self.value as u64)
+                    } else {
+                        x.if_constant() == Some(self.value as u64)
+                    }
+                })
+            });
+            if found {
+                self.found = true;
+                ctrl.end_analysis();
+            }
+        }
+    }
+
+    let mut analyzer = Analyzer::<E> {
+        rdata: actx.binary_sections.rdata,
+        value,
+        found: false,
+        phantom: Default::default(),
+    };
+    let mut analysis = FuncAnalysis::new(actx.binary, actx.ctx, func);
+    analysis.analyze(&mut analyzer);
+    analyzer.found
+}
+
 /// Returns true if `func` directly calls a function with one of `values` as one of its
 /// arguments.
 fn calls_with_const_arg<'e, E: ExecutionState<'e>>(
