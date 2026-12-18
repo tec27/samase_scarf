@@ -437,6 +437,27 @@ results! {
         TargetingRClick => targeting_rclick => cache_ui_event_handlers,
         BuildingPlacementLClick => building_placement_lclick => cache_ui_event_handlers,
         BuildingPlacementRClick => building_placement_rclick => cache_ui_event_handlers,
+        // No arguments. Does nothing unless is_placing_building; otherwise moves the preview
+        // to the tile under the mouse and updates building placement tile states for it.
+        UpdateBuildingPlacementPreview => update_building_placement_preview =>
+            cache_building_placement_preview,
+        // a1 i32 layer, a2 Point16 *screen_pos, a3 Point16 *parent_offset (null for layer 1);
+        // cdecl on 32-bit. Draws the building placement preview of the layer
+        // (1 = building being placed, 0 = addon parent) at screen_pos.
+        RenderBuildingPlacementPreviewLayer => render_building_placement_preview_layer =>
+            cache_building_placement_preview_layer_funcs,
+        // a1 u8 layer; cdecl on 32-bit. Hides the building placement preview of the layer.
+        ClearBuildingPlacementPreviewLayer => clear_building_placement_preview_layer =>
+            cache_building_placement_preview_layer_funcs,
+        // a1 u8 order, a2 u16 unit_id, a3 Unit *builder (may be null)
+        // Sets is_placing_building, configures preview layer 1 for unit_id (and layer 0 for
+        // the primary selected unit when placing an addon) and updates the preview.
+        StartBuildingPlacement => start_building_placement => cache_start_building_placement,
+        // a1 i32 layer, a2 u16 unit_id, a3 i32 unit_index (unit array index + 1, 0 if none);
+        // cdecl on 32-bit. Stores unit_id to building_placement_unit_ids[layer] and sets
+        // up the layer's preview graphic.
+        ConfigureBuildingPlacementPreviewLayer => configure_building_placement_preview_layer =>
+            cache_start_building_placement,
         // These are active when not targeting / placing building
         GameScreenLClick => game_screen_lclick => cache_ui_event_handlers,
         GameScreenRClick => game_screen_rclick => cache_game_screen_rclick,
@@ -951,6 +972,22 @@ results! {
         PlayerSkins => player_skins => cache_single_player_start,
         IsPaused => is_paused => cache_misc_clientside,
         IsPlacingBuilding => is_placing_building => cache_misc_clientside,
+        // u16 x/y of the top-left tile of the building placement preview.
+        BuildingPlacementXTile => building_placement_x_tile => cache_building_placement_preview,
+        BuildingPlacementYTile => building_placement_y_tile => cache_building_placement_preview,
+        // u16 array [2]; [1] is the building being placed, [0] the parent building when
+        // placing an addon.
+        BuildingPlacementUnitIds => building_placement_unit_ids =>
+            cache_building_placement_preview,
+        // u32, nonzero when the parent building of an addon is previewed too.
+        BuildingPlacementHasParent => building_placement_has_parent =>
+            cache_building_placement_preview,
+        // u32, update_building_placement_state result of the preview; 0 if it can be placed.
+        BuildingPlacementError => building_placement_error => cache_building_placement_preview,
+        // u8 array [2][0x30], placement state of each tile of the preview footprint, indexed
+        // by [layer][y * 6 + x]. Layer 1 is the building being placed, 0 the addon parent.
+        BuildingPlacementTileStates => building_placement_tile_states =>
+            cache_building_placement_tile_states,
         IsTargeting => is_targeting => cache_misc_clientside,
         ClientSelection => client_selection => cache_game_screen_rclick,
         DialogReturnCode => dialog_return_code => cache_glucmpgn_events,
@@ -3312,6 +3349,91 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
 
     fn is_targeting(&mut self, actx: &AnalysisCtx<'e, E>) -> Option<Operand<'e>> {
         self.cache_many_op(OperandAnalysis::IsTargeting, |s| s.cache_misc_clientside(actx))
+    }
+
+    fn cache_building_placement_preview(&mut self, actx: &AnalysisCtx<'e, E>) {
+        use AddressAnalysis::*;
+        use OperandAnalysis::*;
+        self.cache_many(
+            &[UpdateBuildingPlacementPreview],
+            &[BuildingPlacementXTile, BuildingPlacementYTile, BuildingPlacementUnitIds,
+                BuildingPlacementHasParent, BuildingPlacementError],
+            |s| {
+                let lclick = s.cache_many_addr(
+                    BuildingPlacementLClick,
+                    |s| s.cache_ui_event_handlers(actx),
+                )?;
+                let update_state = s.cache_many_addr(
+                    UpdateBuildingPlacementState,
+                    |s| s.cache_ai_place_building(actx),
+                )?;
+                let is_placing_building = s.is_placing_building(actx)?;
+                let result = clientside::analyze_building_placement_preview(
+                    actx,
+                    lclick,
+                    update_state,
+                    is_placing_building,
+                );
+                Some((
+                    [result.update_building_placement_preview],
+                    [result.x_tile, result.y_tile, result.unit_ids, result.has_parent,
+                        result.error],
+                ))
+            })
+    }
+
+    fn cache_building_placement_preview_layer_funcs(&mut self, actx: &AnalysisCtx<'e, E>) {
+        use AddressAnalysis::*;
+        self.cache_many(
+            &[RenderBuildingPlacementPreviewLayer, ClearBuildingPlacementPreviewLayer],
+            &[],
+            |s| {
+                let preview = s.cache_many_addr(
+                    UpdateBuildingPlacementPreview,
+                    |s| s.cache_building_placement_preview(actx),
+                )?;
+                let result = clientside::building_placement_preview_layer_funcs(actx, preview);
+                Some((
+                    [result.render_building_placement_preview_layer,
+                        result.clear_building_placement_preview_layer],
+                    [],
+                ))
+            })
+    }
+
+    fn cache_start_building_placement(&mut self, actx: &AnalysisCtx<'e, E>) {
+        use AddressAnalysis::*;
+        self.cache_many(
+            &[StartBuildingPlacement, ConfigureBuildingPlacementPreviewLayer],
+            &[],
+            |s| {
+                let is_placing_building = s.is_placing_building(actx)?;
+                let unit_ids = s.cache_many_op(
+                    OperandAnalysis::BuildingPlacementUnitIds,
+                    |s| s.cache_building_placement_preview(actx),
+                )?;
+                let result = clientside::start_building_placement(
+                    actx,
+                    &s.function_finder(),
+                    is_placing_building,
+                    unit_ids,
+                );
+                Some((
+                    [result.start_building_placement,
+                        result.configure_building_placement_preview_layer],
+                    [],
+                ))
+            })
+    }
+
+    fn cache_building_placement_tile_states(&mut self, actx: &AnalysisCtx<'e, E>) {
+        self.cache_single_operand(OperandAnalysis::BuildingPlacementTileStates, |s| {
+            let update_state = s.cache_many_addr(
+                AddressAnalysis::UpdateBuildingPlacementState,
+                |s| s.cache_ai_place_building(actx),
+            )?;
+            clientside::building_placement_tile_states(actx, update_state)
+        });
     }
 
     fn cache_init_units(&mut self, actx: &AnalysisCtx<'e, E>) {

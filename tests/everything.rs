@@ -1544,6 +1544,17 @@ fn everything_12310g() {
         assert_eq!(analysis.next_command_selected_unit().unwrap().0, 0x776aa0);
         assert_eq!(analysis.update_and_draw_particles().unwrap().0, 0xa96870);
         assert_eq!(analysis.step_triggers().unwrap().0, 0x7ab9a0);
+        assert_eq!(analysis.update_building_placement_preview().unwrap().0, 0x7520e0);
+        assert_eq!(analysis.render_building_placement_preview_layer().unwrap().0, 0x752350);
+        assert_eq!(analysis.clear_building_placement_preview_layer().unwrap().0, 0x751580);
+        assert_eq!(analysis.start_building_placement().unwrap().0, 0x751a30);
+        assert_eq!(analysis.configure_building_placement_preview_layer().unwrap().0, 0x751680);
+        assert_eq!(analysis.building_placement_x_tile().unwrap(), ctx.mem16c(0x11a44b0));
+        assert_eq!(analysis.building_placement_y_tile().unwrap(), ctx.mem16c(0x11a44b2));
+        assert_eq!(analysis.building_placement_unit_ids().unwrap(), ctx.constant(0x11a44b4));
+        assert_eq!(analysis.building_placement_has_parent().unwrap(), ctx.mem32c(0x11a44c8));
+        assert_eq!(analysis.building_placement_error().unwrap(), ctx.mem32c(0x11a44cc));
+        assert_eq!(analysis.building_placement_tile_states().unwrap(), ctx.constant(0x11a4450));
     });
     test_with_extra_checks_64(Path::new("12310g.exe"), |ctx, analysis| {
         assert_eq!(analysis.game_screen_rclick().unwrap().0, 0x1403b1490);
@@ -1556,6 +1567,23 @@ fn everything_12310g() {
         assert_eq!(analysis.next_command_selected_unit().unwrap().0, 0x1403d8800);
         assert_eq!(analysis.update_and_draw_particles().unwrap().0, 0x1407959c0);
         assert_eq!(analysis.step_triggers().unwrap().0, 0x14041bee0);
+        assert_eq!(analysis.update_building_placement_preview().unwrap().0, 0x1403aed90);
+        assert_eq!(analysis.render_building_placement_preview_layer().unwrap().0, 0x1403af070);
+        assert_eq!(analysis.clear_building_placement_preview_layer().unwrap().0, 0x1403ae0b0);
+        assert_eq!(analysis.start_building_placement().unwrap().0, 0x1403ae5b0);
+        assert_eq!(
+            analysis.configure_building_placement_preview_layer().unwrap().0,
+            0x1403ae1e0,
+        );
+        assert_eq!(analysis.building_placement_x_tile().unwrap(), ctx.mem16c(0x141095770));
+        assert_eq!(analysis.building_placement_y_tile().unwrap(), ctx.mem16c(0x141095772));
+        assert_eq!(analysis.building_placement_unit_ids().unwrap(), ctx.constant(0x141095774));
+        assert_eq!(analysis.building_placement_has_parent().unwrap(), ctx.mem32c(0x141095788));
+        assert_eq!(analysis.building_placement_error().unwrap(), ctx.mem32c(0x14109578c));
+        assert_eq!(
+            analysis.building_placement_tile_states().unwrap(),
+            ctx.constant(0x141095710),
+        );
     });
 }
 
@@ -1758,7 +1786,8 @@ fn test_nongeneric<'e, E: ExecutionState<'e>>(
                 AiExpansionPlayerCursor | ScreenScrollMaxX | ScreenScrollMaxY |
                 ScreenScrollBottomPaddingTiles | ScreenScrollLastTickNegated |
                 CursorAnimationNextTick | CursorAnimationFrame | PaletteCycleLastTick |
-                FollowViewActive | FollowUnitUniqueId =>
+                FollowViewActive | FollowUnitUniqueId | BuildingPlacementXTile |
+                BuildingPlacementYTile | BuildingPlacementHasParent | BuildingPlacementError =>
             {
                 check_global_opt(result, binary, op.name());
             }
@@ -1788,7 +1817,8 @@ fn test_nongeneric<'e, E: ExecutionState<'e>>(
                 DcreepStatePool | PlayerTriggerLists | PlayerTriggerWaitActiveFlags |
                 PlayerTriggerWaitTimers | PlayerTriggerVictoryStates | PlayerTriggerActiveFlags |
                 CachedMineralCosts | CachedGasCosts | CachedSupplyCosts | GameSettingGroups |
-                StatTxtStringTable | UnitMapNameOverrides | DelayedControlActivations =>
+                StatTxtStringTable | UnitMapNameOverrides | DelayedControlActivations |
+                BuildingPlacementUnitIds | BuildingPlacementTileStates =>
             {
                 check_global_struct_opt(result, binary, op.name());
             }

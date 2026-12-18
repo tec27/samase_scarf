@@ -4444,3 +4444,556 @@ impl<'a, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
         }
     }
 }
+
+pub(crate) struct BuildingPlacementPreview<'e, Va: VirtualAddress> {
+    pub update_building_placement_preview: Option<Va>,
+    pub x_tile: Option<Operand<'e>>,
+    pub y_tile: Option<Operand<'e>>,
+    pub unit_ids: Option<Operand<'e>>,
+    pub has_parent: Option<Operand<'e>>,
+    pub error: Option<Operand<'e>>,
+}
+
+pub(crate) fn analyze_building_placement_preview<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    building_placement_lclick: E::VirtualAddress,
+    update_building_placement_state: E::VirtualAddress,
+    is_placing_building: Operand<'e>,
+) -> BuildingPlacementPreview<'e, E::VirtualAddress> {
+    let binary = actx.binary;
+    let ctx = actx.ctx;
+    let mut result = BuildingPlacementPreview {
+        update_building_placement_preview: None,
+        x_tile: None,
+        y_tile: None,
+        unit_ids: None,
+        has_parent: None,
+        error: None,
+    };
+    let mut analyzer = BuildingPlacementPreviewAnalyzer::<E> {
+        result: &mut result,
+        update_building_placement_state,
+        is_placing_building,
+        state: BuildingPlacementPreviewState::PlacedBuildingCall,
+        inline_depth: 0,
+        inline_entry: E::VirtualAddress::from_u64(0),
+        is_placing_building_checked: false,
+        mem16_stores: bumpvec_with_capacity(0x10, &actx.bump),
+        mem16_store_depth: 0,
+        unit_id: None,
+        has_parent_candidate: None,
+    };
+    let mut analysis = FuncAnalysis::new(binary, ctx, building_placement_lclick);
+    analysis.analyze(&mut analyzer);
+    result
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum BuildingPlacementPreviewState {
+    /// Find update_building_placement_state(_, _, x_tile, y_tile, unit_ids[1], 1, 1, 0, 0),
+    /// with x_tile and y_tile having been stored to u16 globals before the call.
+    /// Inlines the functions that building_placement_lclick calls; the preview function
+    /// returns early if is_placing_building == 0. Callees of the preview function are
+    /// inlined too, as some builds store the tile and call update_building_placement_state
+    /// in separate helper functions.
+    PlacedBuildingCall,
+    /// After the first call, `if has_parent != 0` leads to
+    /// update_building_placement_state(_, _, _, _, unit_ids[0], 0, 1, 0, 0),
+    /// and the result of the first call is stored to a u32 global.
+    ParentCall,
+}
+
+struct BuildingPlacementPreviewAnalyzer<'a, 'acx, 'e, E: ExecutionState<'e>> {
+    result: &'a mut BuildingPlacementPreview<'e, E::VirtualAddress>,
+    update_building_placement_state: E::VirtualAddress,
+    is_placing_building: Operand<'e>,
+    state: BuildingPlacementPreviewState,
+    inline_depth: u8,
+    /// Entry of the function inlined from building_placement_lclick.
+    inline_entry: E::VirtualAddress,
+    is_placing_building_checked: bool,
+    /// Constant addresses of Mem16 globals written so far.
+    mem16_stores: BumpVec<'acx, u64>,
+    /// Inline depth of the function that wrote to `mem16_stores` last.
+    mem16_store_depth: u8,
+    /// Mem16[unit_ids + 2]
+    unit_id: Option<MemAccess<'e>>,
+    has_parent_candidate: Option<Operand<'e>>,
+}
+
+impl<'a, 'acx, 'e, E: ExecutionState<'e>> BuildingPlacementPreviewAnalyzer<'a, 'acx, 'e, E> {
+    /// Returns the stored Mem16 global that holds the same value as the call argument.
+    fn stored_mem16_arg(
+        &self,
+        ctrl: &mut Control<'e, '_, '_, Self>,
+        arg_index: u8,
+    ) -> Option<Operand<'e>> {
+        let ctx = ctrl.ctx();
+        let arg = ctrl.resolve_arg_u16(arg_index);
+        if arg.if_constant().is_some() {
+            return None;
+        }
+        self.mem16_stores.iter()
+            .map(|&addr| ctx.mem16c(addr))
+            .find(|&mem| ctrl.resolve(mem) == arg)
+    }
+
+    fn set_call_result(&self, ctrl: &mut Control<'e, '_, '_, Self>) {
+        // Both calls get the same result, so that the value that is stored to the
+        // error global stays Custom(0) when branches merge.
+        let ctx = ctrl.ctx();
+        ctrl.skip_call_preserve_esp();
+        ctrl.set_register(0, ctx.custom(0));
+    }
+}
+
+impl<'a, 'acx, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
+    BuildingPlacementPreviewAnalyzer<'a, 'acx, 'e, E>
+{
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        let ctx = ctrl.ctx();
+        match *op {
+            Operation::Call(dest) => {
+                let Some(dest) = ctrl.resolve_va(dest) else { return };
+                if dest != self.update_building_placement_state {
+                    let inline = self.state == BuildingPlacementPreviewState::PlacedBuildingCall &&
+                        (self.inline_depth == 0 ||
+                            (self.inline_depth == 1 && self.is_placing_building_checked));
+                    if inline {
+                        if self.inline_depth == 0 {
+                            self.inline_entry = dest;
+                            self.is_placing_building_checked = false;
+                            self.mem16_stores.clear();
+                            self.inline_depth = 1;
+                            ctrl.analyze_with_current_state(self, dest);
+                            self.inline_depth = 0;
+                            if self.state != BuildingPlacementPreviewState::PlacedBuildingCall {
+                                ctrl.end_analysis();
+                            }
+                        } else {
+                            // Continue with the state at the helper function's return, so
+                            // that an update_building_placement_state result that the helper
+                            // returns reaches the error store.
+                            self.inline_depth = 2;
+                            ctrl.inline(self, dest);
+                            ctrl.skip_operation();
+                            self.inline_depth = 1;
+                        }
+                    }
+                    return;
+                }
+                let layer = ctrl.resolve_arg_u32(5).if_constant();
+                let ok = ctrl.resolve_arg_u8(6) == ctx.const_1() &&
+                    ctrl.resolve_arg_u8(7) == ctx.const_0() &&
+                    ctrl.resolve_arg_u8(8) == ctx.const_0();
+                if !ok {
+                    return;
+                }
+                let unit_id = ctrl.resolve_arg_u16(4)
+                    .if_mem16()
+                    .filter(|x| x.if_constant_address().is_some());
+                let Some(&unit_id) = unit_id else { return };
+                match self.state {
+                    BuildingPlacementPreviewState::PlacedBuildingCall => {
+                        if layer != Some(1) {
+                            return;
+                        }
+                        let x_tile = self.stored_mem16_arg(ctrl, 2);
+                        let y_tile = self.stored_mem16_arg(ctrl, 3);
+                        if let (Some(x_tile), Some(y_tile)) = (x_tile, y_tile) {
+                            if x_tile != y_tile {
+                                self.result.x_tile = Some(x_tile);
+                                self.result.y_tile = Some(y_tile);
+                                self.unit_id = Some(unit_id);
+                                if self.inline_depth != 0 && self.is_placing_building_checked {
+                                    self.result.update_building_placement_preview =
+                                        Some(self.inline_entry);
+                                }
+                                self.state = BuildingPlacementPreviewState::ParentCall;
+                                ctrl.clear_unchecked_branches();
+                                self.set_call_result(ctrl);
+                            }
+                        }
+                    }
+                    BuildingPlacementPreviewState::ParentCall => {
+                        if layer != Some(0) {
+                            return;
+                        }
+                        let placed_unit_id = self.unit_id
+                            .and_then(|x| x.if_constant_address());
+                        let parent_unit_id = unit_id.if_constant_address();
+                        if let (Some(placed), Some(parent)) = (placed_unit_id, parent_unit_id) {
+                            if parent.wrapping_add(2) == placed {
+                                self.result.unit_ids = Some(ctx.constant(parent));
+                                self.result.has_parent = self.has_parent_candidate;
+                            }
+                        }
+                        self.set_call_result(ctrl);
+                        if self.result.unit_ids.is_some() && self.result.error.is_some() {
+                            ctrl.end_analysis();
+                        }
+                    }
+                }
+            }
+            Operation::Move(DestOperand::Memory(ref mem), value) => {
+                if mem.size == MemAccessSize::Mem16 {
+                    if self.state == BuildingPlacementPreviewState::PlacedBuildingCall {
+                        let mem = ctrl.resolve_mem(mem);
+                        if let Some(addr) = mem.if_constant_address() {
+                            if !self.mem16_stores.contains(&addr) {
+                                self.mem16_stores.push(addr);
+                            }
+                            self.mem16_store_depth = self.inline_depth;
+                        }
+                    }
+                } else if mem.size == MemAccessSize::Mem32 {
+                    if self.state == BuildingPlacementPreviewState::ParentCall &&
+                        self.result.error.is_none()
+                    {
+                        let value = ctrl.resolve(value);
+                        if value.unwrap_and_mask() == ctx.custom(0) {
+                            let mem = ctrl.resolve_mem(mem);
+                            if mem.is_global() {
+                                self.result.error = Some(ctx.memory(&mem));
+                                if self.result.unit_ids.is_some() {
+                                    ctrl.end_analysis();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Operation::Jump { condition, .. } => {
+                let condition = ctrl.resolve(condition);
+                let after_tile_stores = self.inline_depth != 0 &&
+                    self.state == BuildingPlacementPreviewState::PlacedBuildingCall &&
+                    self.mem16_stores.len() >= 2 &&
+                    self.mem16_store_depth == self.inline_depth;
+                if after_tile_stores && condition.if_constant().is_none() {
+                    // The tile is moved by one if the tile's screen position is negative.
+                    // Follow only one branch, so that the merged x/y tile values don't become
+                    // undefined before they are passed to update_building_placement_state.
+                    ctrl.skip_operation();
+                    return;
+                }
+                let Some((x, _)) = condition.if_arithmetic_eq_neq_zero(ctx) else { return };
+                match self.state {
+                    BuildingPlacementPreviewState::PlacedBuildingCall => {
+                        if self.inline_depth != 0 && x == self.is_placing_building {
+                            self.is_placing_building_checked = true;
+                        }
+                    }
+                    BuildingPlacementPreviewState::ParentCall => {
+                        if self.has_parent_candidate.is_none() {
+                            let is_global_u32 = x.if_mem32()
+                                .is_some_and(|x| x.if_constant_address().is_some());
+                            if is_global_u32 && x != self.is_placing_building {
+                                self.has_parent_candidate = Some(x);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+/// Finds `u8 tile_states[2][0x30]` from update_building_placement_state, which
+/// clears the layer `a6` with `memset(&tile_states[a6], error, 0x30)` when the
+/// position is outside the map.
+pub(crate) fn building_placement_tile_states<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    update_building_placement_state: E::VirtualAddress,
+) -> Option<Operand<'e>> {
+    let binary = actx.binary;
+    let ctx = actx.ctx;
+    let mut analyzer = BuildingPlacementTileStatesAnalyzer::<E> {
+        result: None,
+        arg_cache: &actx.arg_cache,
+    };
+    let mut analysis = FuncAnalysis::new(binary, ctx, update_building_placement_state);
+    analysis.analyze(&mut analyzer);
+    analyzer.result
+}
+
+struct BuildingPlacementTileStatesAnalyzer<'a, 'e, E: ExecutionState<'e>> {
+    result: Option<Operand<'e>>,
+    arg_cache: &'a ArgCache<'e, E>,
+}
+
+impl<'a, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
+    BuildingPlacementTileStatesAnalyzer<'a, 'e, E>
+{
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        if let Operation::Call(..) = *op {
+            let ctx = ctrl.ctx();
+            if ctrl.resolve_arg_u32(2).if_constant() != Some(0x30) {
+                return;
+            }
+            let dest = ctrl.resolve_arg(0);
+            let layer = ctx.and_const(self.arg_cache.on_entry(5), 0xffff_ffff);
+            let result = dest.if_add_with_const()
+                .filter(|&(l, _)| {
+                    l.if_arithmetic_mul_const(0x30)
+                        .is_some_and(|x| x.unwrap_sext().unwrap_and_mask() == layer)
+                })
+                .map(|(_, c)| c);
+            if let Some(c) = result {
+                self.result = Some(ctx.constant(c));
+                ctrl.end_analysis();
+            }
+        }
+    }
+}
+
+pub(crate) struct BuildingPlacementPreviewLayerFuncs<Va: VirtualAddress> {
+    pub render_building_placement_preview_layer: Option<Va>,
+    pub clear_building_placement_preview_layer: Option<Va>,
+}
+
+/// From update_building_placement_preview, finds
+/// - render_building_placement_preview_layer, called as `func(1, &screen_pos, null)` and,
+///     for an addon's parent building, as `func(0, &screen_pos, &parent_offset)`, with
+///     both points on stack.
+/// - clear_building_placement_preview_layer, called as `func(1)` immediately followed by
+///     `func(0)` when the mouse is outside the game screen.
+pub(crate) fn building_placement_preview_layer_funcs<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    update_building_placement_preview: E::VirtualAddress,
+) -> BuildingPlacementPreviewLayerFuncs<E::VirtualAddress> {
+    let binary = actx.binary;
+    let ctx = actx.ctx;
+    let bump = &actx.bump;
+    let mut analyzer = BuildingPlacementPreviewLayerAnalyzer::<E> {
+        render_candidates: bumpvec_with_capacity(4, bump),
+        clear_candidates: bumpvec_with_capacity(4, bump),
+        last_layer_1_call: None,
+    };
+    let mut analysis = FuncAnalysis::new(binary, ctx, update_building_placement_preview);
+    analysis.analyze(&mut analyzer);
+
+    let mut result = BuildingPlacementPreviewLayerFuncs {
+        render_building_placement_preview_layer: None,
+        clear_building_placement_preview_layer: None,
+    };
+    let mut renders = analyzer.render_candidates.iter()
+        .filter(|x| x.1 && x.2)
+        .map(|x| x.0);
+    let render = renders.next();
+    if render.is_none() || renders.next().is_some() {
+        return result;
+    }
+    let mut clears = analyzer.clear_candidates.iter()
+        .copied()
+        .filter(|&x| Some(x) != render);
+    let clear = clears.next();
+    if clears.next().is_some() {
+        return result;
+    }
+    result.render_building_placement_preview_layer = render;
+    result.clear_building_placement_preview_layer = clear;
+    result
+}
+
+struct BuildingPlacementPreviewLayerAnalyzer<'acx, 'e, E: ExecutionState<'e>> {
+    /// (func, called with (1, stack, 0), called with (0, stack, stack))
+    render_candidates: BumpVec<'acx, (E::VirtualAddress, bool, bool)>,
+    /// Functions called with 1 and then 0 with no other calls between.
+    clear_candidates: BumpVec<'acx, E::VirtualAddress>,
+    last_layer_1_call: Option<E::VirtualAddress>,
+}
+
+impl<'acx, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
+    BuildingPlacementPreviewLayerAnalyzer<'acx, 'e, E>
+{
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        if let Operation::Call(dest) = *op {
+            let Some(dest) = ctrl.resolve_va(dest) else {
+                self.last_layer_1_call = None;
+                return;
+            };
+            let ctx = ctrl.ctx();
+            let is_stack = |op: Operand<'e>| {
+                op.if_memory().is_none() &&
+                    op.iter_no_mem_addr().any(|x| x.if_register() == Some(4))
+            };
+            let layer = ctrl.resolve_arg_u32(0).if_constant();
+            if layer == Some(1) || layer == Some(0) {
+                let arg2 = ctrl.resolve_arg(1);
+                let arg3 = ctrl.resolve_arg(2);
+                if is_stack(arg2) {
+                    let placed = layer == Some(1) && arg3 == ctx.const_0();
+                    let parent = layer == Some(0) && is_stack(arg3);
+                    if placed || parent {
+                        let index = match self.render_candidates.iter()
+                            .position(|x| x.0 == dest)
+                        {
+                            Some(s) => s,
+                            None => {
+                                self.render_candidates.push((dest, false, false));
+                                self.render_candidates.len() - 1
+                            }
+                        };
+                        let entry = &mut self.render_candidates[index];
+                        entry.1 |= placed;
+                        entry.2 |= parent;
+                    }
+                }
+            }
+            let layer = ctrl.resolve_arg_u8(0).if_constant();
+            if layer == Some(1) {
+                self.last_layer_1_call = Some(dest);
+            } else {
+                if layer == Some(0) && self.last_layer_1_call == Some(dest) {
+                    if !self.clear_candidates.contains(&dest) {
+                        self.clear_candidates.push(dest);
+                    }
+                }
+                self.last_layer_1_call = None;
+            }
+        }
+    }
+
+    fn branch_start(&mut self, _ctrl: &mut Control<'e, '_, '_, Self>) {
+        self.last_layer_1_call = None;
+    }
+}
+
+pub(crate) struct StartBuildingPlacement<Va: VirtualAddress> {
+    pub start_building_placement: Option<Va>,
+    pub configure_building_placement_preview_layer: Option<Va>,
+}
+
+/// Finds start_building_placement(order, unit_id, builder) from functions writing
+/// `is_placing_building = 1`; it then calls
+/// configure_building_placement_preview_layer(1, unit_id, _), which stores unit_id to
+/// building_placement_unit_ids[1].
+pub(crate) fn start_building_placement<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    functions: &FunctionFinder<'_, 'e, E>,
+    is_placing_building: Operand<'e>,
+    building_placement_unit_ids: Operand<'e>,
+) -> StartBuildingPlacement<E::VirtualAddress> {
+    let mut result = StartBuildingPlacement {
+        start_building_placement: None,
+        configure_building_placement_preview_layer: None,
+    };
+    let Some(is_placing_addr) = is_placing_building.if_mem32()
+        .and_then(|x| x.if_constant_address())
+        .map(|x| E::VirtualAddress::from_u64(x)) else { return result };
+    let Some(unit_ids) = building_placement_unit_ids.if_constant() else { return result };
+    let binary = actx.binary;
+    let ctx = actx.ctx;
+    let funcs = functions.functions();
+    let global_refs = functions.find_functions_using_global(actx, is_placing_addr);
+    let mut found = None;
+    for global_ref in global_refs.iter() {
+        let use_address = global_ref.use_address;
+        let entry_result = entry_of_until(binary, &funcs, use_address, |entry| {
+            let mut analyzer = StartBuildingPlacementAnalyzer::<E> {
+                result: EntryOf::Retry,
+                use_address,
+                is_placing_building,
+                placed_unit_id: unit_ids.wrapping_add(2),
+                arg_cache: &actx.arg_cache,
+                is_placing_set: false,
+                inline_depth: 0,
+                inline_found: false,
+            };
+            let mut analysis = FuncAnalysis::new(binary, ctx, entry);
+            analysis.analyze(&mut analyzer);
+            analyzer.result
+        }).into_option_with_entry();
+        if single_result_assign(entry_result, &mut found) {
+            break;
+        }
+    }
+    if let Some((start, configure)) = found {
+        result.start_building_placement = Some(start);
+        result.configure_building_placement_preview_layer = Some(configure);
+    }
+    result
+}
+
+struct StartBuildingPlacementAnalyzer<'a, 'e, E: ExecutionState<'e>> {
+    result: EntryOf<E::VirtualAddress>,
+    use_address: E::VirtualAddress,
+    is_placing_building: Operand<'e>,
+    /// Address of building_placement_unit_ids[1]
+    placed_unit_id: u64,
+    arg_cache: &'a ArgCache<'e, E>,
+    is_placing_set: bool,
+    inline_depth: u8,
+    inline_found: bool,
+}
+
+impl<'a, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
+    StartBuildingPlacementAnalyzer<'a, 'e, E>
+{
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        let ctx = ctrl.ctx();
+        let unit_id = ctx.and_const(self.arg_cache.on_entry(1), 0xffff);
+        if self.inline_depth != 0 {
+            match *op {
+                Operation::Move(DestOperand::Memory(ref mem), value)
+                    if mem.size == MemAccessSize::Mem16 =>
+                {
+                    let mem = ctrl.resolve_mem(mem);
+                    let ok = mem.if_constant_address() == Some(self.placed_unit_id) &&
+                        ctx.and_const(ctrl.resolve(value), 0xffff) == unit_id;
+                    if ok {
+                        self.inline_found = true;
+                        ctrl.end_analysis();
+                    }
+                }
+                Operation::Call(..) => {
+                    ctrl.end_analysis();
+                }
+                _ => (),
+            }
+            return;
+        }
+        let retry = matches!(self.result, EntryOf::Retry);
+        if retry && ctrl.instruction_contains_address(self.use_address) {
+            self.result = EntryOf::Stop;
+        }
+        match *op {
+            Operation::Move(DestOperand::Memory(ref mem), value)
+                if mem.size == MemAccessSize::Mem32 =>
+            {
+                if ctrl.resolve(value) == ctx.const_1() {
+                    let mem = ctrl.resolve_mem(mem);
+                    if ctx.memory(&mem) == self.is_placing_building {
+                        self.is_placing_set = true;
+                    }
+                }
+            }
+            Operation::Call(dest) if self.is_placing_set => {
+                let ok = ctrl.resolve_arg_u32(0) == ctx.const_1() &&
+                    ctrl.resolve_arg_u16(1) == unit_id;
+                if ok {
+                    if let Some(dest) = ctrl.resolve_va(dest) {
+                        self.inline_depth = 1;
+                        self.inline_found = false;
+                        ctrl.analyze_with_current_state(self, dest);
+                        self.inline_depth = 0;
+                        if self.inline_found {
+                            self.result = EntryOf::Ok(dest);
+                            ctrl.end_analysis();
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+}

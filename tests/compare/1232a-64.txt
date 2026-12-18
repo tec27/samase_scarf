@@ -64,11 +64,13 @@ check_weapon_targeting_flags: 14019fe00
 choose_snp: 14038b370
 clamp_zoom: 140227f60
 clear_build_queue: 140196230
+clear_building_placement_preview_layer: 1403b0220
 clear_render_target: 140759480
 clear_transient_sprite_state_for_save: 140189360
 clip_cursor: 14036f530
 command_lobby_map_p2p: 1402ec340
 config_vsync_value: 14040a900
+configure_building_placement_preview_layer: 1403b0480
 construct_game_lobby_screen: 1404ecc20
 create_bullet: 1401752e0
 create_fow_sprite: 14018e690
@@ -259,6 +261,7 @@ refresh_ui: 1403f8140
 remove_from_client_selection: 1401b2f70
 remove_from_selections: 1403da130
 remove_references: 1401b30b0
+render_building_placement_preview_layer: 1403b1180
 render_screen: 1405e1f40
 replay_end: 1403bba60
 reset_ui_event_handlers: 1402fdd70
@@ -314,6 +317,7 @@ snet_send_packets: 1405af7a0
 spawn_dialog: 140605910
 splash_full: 140175d20
 splash_lurker: 140175f90
+start_building_placement: 1403b0780
 start_cloaking: 1401d3410
 start_targeting: 1403fa820
 start_udp_server: 140445f10
@@ -392,6 +396,7 @@ unit_was_hit: 1401a7740
 unlock_mission: 1404012f0
 update_and_draw_particles: 140758370
 update_attack_target: 1401a00d0
+update_building_placement_preview: 1403b0ea0
 update_building_placement_state: 1402ab2a0
 update_cloak_state: 1401ccec0
 update_game_cursor: 1402c7030
@@ -428,6 +433,12 @@ base_anim_set: 140cfaaa0
 bnet_controller: (Mem64[140c6d1e8] ^ 86979f02f3dc7a5d)
 building_ai_free_list: Mem64[140d26a30]
 building_ai_pool_storage: 140d131b0
+building_placement_error: Mem32[140f1af6c]
+building_placement_has_parent: Mem32[140f1af68]
+building_placement_tile_states: 140f1aef0
+building_placement_unit_ids: 140f1af58
+building_placement_x_tile: Mem16[140f1af54]
+building_placement_y_tile: Mem16[140f1af56]
 builtin_turn_latency: Mem32[140f15fa8]
 cached_gas_costs: 140d596d0
 cached_mineral_costs: 140d596a0
