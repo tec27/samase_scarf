@@ -64,6 +64,7 @@ check_weapon_targeting_flags: 0056e550
 choose_snp: 006f3d50
 clamp_zoom: 005db130
 clear_build_queue: 00562e00
+clear_building_placement_overlays: 00543d60
 clear_building_placement_preview_layer: 0071d450
 clear_render_target: 00968130
 clear_transient_sprite_state_for_save: 0054e280
@@ -79,6 +80,7 @@ create_lone_sprite: 00551aa0
 create_starting_units: 0071bf90
 create_team_game_starting_units: 0071d0b0
 create_unit: 0057e620
+create_unit_placement_overlay: 005a12f0
 creep_modify_state: 00944770
 creep_update_border_for_tile: 009436a0
 ctrl_set_timer: 00936c20
@@ -184,6 +186,7 @@ init_status_screen: 0075e840
 init_storm_networking: 006f4020
 init_terrain: 005dc410
 init_units: 00580450
+initialize_building_placement_special_overlays: 0071dde0
 is_outside_attack_range: 00575630
 is_outside_game_screen: 0065b020
 join_custom_game: None
@@ -256,6 +259,7 @@ rebuild_selection_visuals_after_save: 0054e300
 receive_storm_turns: 006ebd40
 recompute_turn_durations: 00692140
 record_turn_sync_slot: 007123c0
+refresh_building_placement_overlays: 0071dae0
 refresh_pylon_aura_visibility: 00592860
 refresh_ui: 0076b520
 remove_from_client_selection: 005818e0

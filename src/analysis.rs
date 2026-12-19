@@ -458,6 +458,27 @@ results! {
         // up the layer's preview graphic.
         ConfigureBuildingPlacementPreviewLayer => configure_building_placement_preview_layer =>
             cache_start_building_placement,
+        // No arguments. Adds placement overlays with create_unit_placement_overlay to the
+        // player 11 units that building_placement_unit_ids[1] is placed on, such as vespene
+        // geysers when placing a gas building.
+        // Not found in 1.21.1 and older, where callers inline the check choosing between
+        // separate loops for each kind of building.
+        InitializeBuildingPlacementSpecialOverlays =>
+            initialize_building_placement_special_overlays => cache_building_placement_overlays,
+        // this = Unit *unit, a1 u16 unit_id; thiscall on 32-bit. Adds the placement overlay
+        // images of unit_id (a half-transparent image of the building and its footprint
+        // outline) to the unit's sprite. Returns nonzero if they were added.
+        CreateUnitPlacementOverlay => create_unit_placement_overlay =>
+            cache_building_placement_overlays,
+        // No arguments. Does nothing if building_placement_has_parent; otherwise clears
+        // existing placement overlays and recreates them with
+        // initialize_building_placement_special_overlays.
+        RefreshBuildingPlacementOverlays => refresh_building_placement_overlays =>
+            cache_building_placement_overlays,
+        // No arguments. Removes every placement_images / placement_rects entry from the
+        // sprite it was added to.
+        ClearBuildingPlacementOverlays => clear_building_placement_overlays =>
+            cache_building_placement_overlays,
         // These are active when not targeting / placing building
         GameScreenLClick => game_screen_lclick => cache_ui_event_handlers,
         GameScreenRClick => game_screen_rclick => cache_game_screen_rclick,
@@ -3421,6 +3442,42 @@ impl<'e, E: ExecutionState<'e>> AnalysisCache<'e, E> {
                 Some((
                     [result.start_building_placement,
                         result.configure_building_placement_preview_layer],
+                    [],
+                ))
+            })
+    }
+
+    fn cache_building_placement_overlays(&mut self, actx: &AnalysisCtx<'e, E>) {
+        use AddressAnalysis::*;
+        self.cache_many(
+            &[InitializeBuildingPlacementSpecialOverlays, CreateUnitPlacementOverlay,
+                RefreshBuildingPlacementOverlays, ClearBuildingPlacementOverlays],
+            &[],
+            |s| {
+                let start = s.cache_many_addr(
+                    StartBuildingPlacement,
+                    |s| s.cache_start_building_placement(actx),
+                )?;
+                let unit_ids = s.cache_many_op(
+                    OperandAnalysis::BuildingPlacementUnitIds,
+                    |s| s.cache_building_placement_preview(actx),
+                )?;
+                let placement_images = s.cache_many_op(
+                    OperandAnalysis::PlacementImages,
+                    |s| s.cache_init_images(actx),
+                )?;
+                let result = clientside::building_placement_overlays(
+                    actx,
+                    &s.function_finder(),
+                    start,
+                    unit_ids,
+                    placement_images,
+                );
+                Some((
+                    [result.initialize_building_placement_special_overlays,
+                        result.create_unit_placement_overlay,
+                        result.refresh_building_placement_overlays,
+                        result.clear_building_placement_overlays],
                     [],
                 ))
             })

@@ -4997,3 +4997,333 @@ impl<'a, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
         }
     }
 }
+
+pub(crate) struct BuildingPlacementOverlays<Va: VirtualAddress> {
+    pub initialize_building_placement_special_overlays: Option<Va>,
+    pub create_unit_placement_overlay: Option<Va>,
+    pub refresh_building_placement_overlays: Option<Va>,
+    pub clear_building_placement_overlays: Option<Va>,
+}
+
+/// Finds a function that start_building_placement calls which loops through units of
+/// player 11 starting from `get_first_player_unit(0xb)`, calling
+/// create_unit_placement_overlay(this = unit, building_placement_unit_ids[1]) and storing
+/// whether any overlay was created to a u8 global.
+/// That function is initialize_building_placement_special_overlays if it checks
+/// building_placement_unit_ids[1] (passing it to a function) before the loop. Older
+/// builds have a separate loop function for each kind of building, and the check
+/// choosing between them is inlined to the callers, so
+/// initialize_building_placement_special_overlays doesn't exist there.
+///
+/// refresh_building_placement_overlays is the function that checks that u8 global,
+/// calls clear_building_placement_overlays, clears the u8 global and then calls or
+/// jumps to the loop function.
+/// clear_building_placement_overlays is verified to read placement_images.
+pub(crate) fn building_placement_overlays<'e, E: ExecutionState<'e>>(
+    actx: &AnalysisCtx<'e, E>,
+    functions: &FunctionFinder<'_, 'e, E>,
+    start_building_placement: E::VirtualAddress,
+    building_placement_unit_ids: Operand<'e>,
+    placement_images: Operand<'e>,
+) -> BuildingPlacementOverlays<E::VirtualAddress> {
+    let binary = actx.binary;
+    let ctx = actx.ctx;
+    let bump = &actx.bump;
+    let mut result = BuildingPlacementOverlays {
+        initialize_building_placement_special_overlays: None,
+        create_unit_placement_overlay: None,
+        refresh_building_placement_overlays: None,
+        clear_building_placement_overlays: None,
+    };
+    let Some(unit_ids) = building_placement_unit_ids.if_constant() else { return result };
+    let Some(placement_images) = placement_images.if_constant() else { return result };
+    let mut analyzer = InitPlacementOverlaysAnalyzer::<E> {
+        binary,
+        placed_unit_id: ctx.mem16c(unit_ids.wrapping_add(2)),
+        checked: bumpvec_with_capacity(0x20, bump),
+        result: None,
+    };
+    let mut analysis = FuncAnalysis::new(binary, ctx, start_building_placement);
+    analysis.analyze(&mut analyzer);
+    let Some(found) = analyzer.result else { return result };
+    let loop_func = found.loop_func;
+    if found.checks_placed_unit_id {
+        result.initialize_building_placement_special_overlays = Some(loop_func);
+    }
+    result.create_unit_placement_overlay = Some(found.create);
+    let flag = found.flag;
+
+    let Some(flag_addr) = flag.if_constant_address() else { return result };
+    let image_size = E::struct_layouts().image_size();
+    let placement_images_end = placement_images.wrapping_add(image_size * 0x40);
+    let mut global_refs =
+        functions.find_functions_using_global(actx, E::VirtualAddress::from_u64(flag_addr));
+    global_refs.sort_unstable_by_key(|x| x.func_entry);
+    global_refs.dedup_by_key(|x| x.func_entry);
+    let mut found = None;
+    for global_ref in global_refs.iter() {
+        let entry = global_ref.func_entry;
+        if entry == loop_func {
+            continue;
+        }
+        let mut analyzer = RefreshPlacementOverlaysAnalyzer::<E> {
+            loop_func,
+            flag,
+            last_call: None,
+            clear: None,
+            reaches_loop_func: false,
+        };
+        let mut analysis = FuncAnalysis::new(binary, ctx, entry);
+        analysis.analyze(&mut analyzer);
+        let Some(clear) = analyzer.clear else { continue };
+        if !analyzer.reaches_loop_func {
+            continue;
+        }
+        let mut analyzer = ClearPlacementOverlaysAnalyzer::<E> {
+            placement_images,
+            placement_images_end,
+            reads_placement_images: false,
+            phantom: Default::default(),
+        };
+        let mut analysis = FuncAnalysis::new(binary, ctx, clear);
+        analysis.analyze(&mut analyzer);
+        if analyzer.reads_placement_images {
+            if single_result_assign(Some((entry, clear)), &mut found) {
+                break;
+            }
+        }
+    }
+    if let Some((refresh, clear)) = found {
+        result.refresh_building_placement_overlays = Some(refresh);
+        result.clear_building_placement_overlays = Some(clear);
+    }
+    result
+}
+
+struct InitPlacementOverlaysAnalyzer<'acx, 'e, E: ExecutionState<'e>> {
+    binary: &'e BinaryFile<E::VirtualAddress>,
+    /// Mem16[building_placement_unit_ids + 2]
+    placed_unit_id: Operand<'e>,
+    checked: BumpVec<'acx, E::VirtualAddress>,
+    result: Option<PlayerUnitOverlayLoop<'e, E::VirtualAddress>>,
+}
+
+struct PlayerUnitOverlayLoop<'e, Va: VirtualAddress> {
+    loop_func: Va,
+    create: Va,
+    /// u8 global set when an overlay was created
+    flag: MemAccess<'e>,
+    /// True if loop_func passes building_placement_unit_ids[1] to a function before
+    /// getting the first unit.
+    checks_placed_unit_id: bool,
+}
+
+impl<'acx, 'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
+    InitPlacementOverlaysAnalyzer<'acx, 'e, E>
+{
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        if let Operation::Call(dest) = *op {
+            let Some(dest) = ctrl.resolve_va(dest) else { return };
+            if self.checked.contains(&dest) {
+                return;
+            }
+            self.checked.push(dest);
+            let ctx = ctrl.ctx();
+            let mut analyzer = PlayerUnitOverlayLoopAnalyzer::<E> {
+                placed_unit_id: self.placed_unit_id,
+                create: None,
+                create_conflict: false,
+                flag: None,
+                inline_depth: 0,
+                player_unit_seen: false,
+                checks_placed_unit_id: false,
+            };
+            let mut analysis = FuncAnalysis::new(self.binary, ctx, dest);
+            analysis.analyze(&mut analyzer);
+            if let (Some(create), Some(flag)) = (analyzer.create, analyzer.flag) {
+                if !analyzer.create_conflict {
+                    self.result = Some(PlayerUnitOverlayLoop {
+                        loop_func: dest,
+                        create,
+                        flag,
+                        checks_placed_unit_id: analyzer.checks_placed_unit_id,
+                    });
+                    ctrl.end_analysis();
+                }
+            }
+        }
+    }
+}
+
+/// Custom(0) is a unit of player 11; calls with `get_first_player_unit(0xb)` shape and
+/// calls with this = Custom(0) (e.g. next unit of player) return Custom(0).
+/// Custom(1) is the result of create_unit_placement_overlay.
+///
+/// Some builds call create_unit_placement_overlay and set the u8 global in a separate
+/// `func(Unit *unit)` (cdecl on 32-bit); calls with Custom(0) as the first argument are
+/// inlined for that.
+struct PlayerUnitOverlayLoopAnalyzer<'e, E: ExecutionState<'e>> {
+    placed_unit_id: Operand<'e>,
+    create: Option<E::VirtualAddress>,
+    create_conflict: bool,
+    /// First constant u8 store after create_unit_placement_overlay call
+    flag: Option<MemAccess<'e>>,
+    inline_depth: u8,
+    player_unit_seen: bool,
+    checks_placed_unit_id: bool,
+}
+
+impl<'e, E: ExecutionState<'e>> PlayerUnitOverlayLoopAnalyzer<'e, E> {
+    fn skip_call_with_result(ctrl: &mut Control<'e, '_, '_, Self>, result: Operand<'e>) {
+        let ctx = ctrl.ctx();
+        ctrl.skip_operation();
+        ctrl.set_register(0, result);
+        ctrl.set_register(1, ctx.new_undef());
+        ctrl.set_register(2, ctx.new_undef());
+        if E::VirtualAddress::SIZE == 8 {
+            for i in 8..12 {
+                ctrl.set_register(i, ctx.new_undef());
+            }
+        }
+    }
+}
+
+impl<'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for PlayerUnitOverlayLoopAnalyzer<'e, E> {
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        let ctx = ctrl.ctx();
+        match *op {
+            Operation::Call(dest) => {
+                let player_unit = ctx.custom(0);
+                if !self.player_unit_seen && self.inline_depth == 0 {
+                    if ctrl.resolve_arg_u16(0) == self.placed_unit_id {
+                        self.checks_placed_unit_id = true;
+                    }
+                }
+                let this = ctrl.resolve_register(1);
+                if this == player_unit {
+                    if ctrl.resolve_arg_thiscall_u16(0) == self.placed_unit_id {
+                        if let Some(dest) = ctrl.resolve_va(dest) {
+                            match self.create {
+                                None => self.create = Some(dest),
+                                Some(old) if old != dest => self.create_conflict = true,
+                                Some(_) => (),
+                            }
+                        }
+                        Self::skip_call_with_result(ctrl, ctx.custom(1));
+                        if E::VirtualAddress::SIZE == 4 {
+                            // Thiscall, pops the argument
+                            let esp = ctrl.resolve_register(4);
+                            ctrl.set_register(4, ctx.add_const(esp, 4));
+                        }
+                    } else {
+                        Self::skip_call_with_result(ctrl, player_unit);
+                    }
+                } else if ctrl.resolve_arg_u32(0) == ctx.constant(0xb) {
+                    self.player_unit_seen = true;
+                    Self::skip_call_with_result(ctrl, player_unit);
+                } else if self.inline_depth == 0 && ctrl.resolve_arg(0) == player_unit {
+                    if let Some(dest) = ctrl.resolve_va(dest) {
+                        self.inline_depth = 1;
+                        ctrl.inline(self, dest);
+                        ctrl.skip_operation();
+                        self.inline_depth = 0;
+                    }
+                }
+            }
+            Operation::Move(DestOperand::Memory(ref mem), _)
+                if mem.size == MemAccessSize::Mem8 =>
+            {
+                if self.create.is_some() && self.flag.is_none() {
+                    let mem = ctrl.resolve_mem(mem);
+                    if mem.if_constant_address().is_some() {
+                        self.flag = Some(mem);
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+struct RefreshPlacementOverlaysAnalyzer<'e, E: ExecutionState<'e>> {
+    loop_func: E::VirtualAddress,
+    flag: MemAccess<'e>,
+    /// Destination of the previous call in the current branch
+    last_call: Option<E::VirtualAddress>,
+    /// Call that was followed by `flag = 0`
+    clear: Option<E::VirtualAddress>,
+    reaches_loop_func: bool,
+}
+
+impl<'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for
+    RefreshPlacementOverlaysAnalyzer<'e, E>
+{
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        let ctx = ctrl.ctx();
+        match *op {
+            Operation::Call(dest) => {
+                let dest = ctrl.resolve_va(dest);
+                if dest == Some(self.loop_func) {
+                    self.reaches_loop_func = true;
+                    self.last_call = None;
+                } else {
+                    self.last_call = dest;
+                }
+            }
+            Operation::Jump { condition, to } => {
+                if ctrl.resolve_va(to) == Some(self.loop_func) {
+                    self.reaches_loop_func = true;
+                    if ctrl.resolve(condition) == ctx.const_1() {
+                        ctrl.end_branch();
+                    }
+                }
+            }
+            Operation::Move(DestOperand::Memory(ref mem), value)
+                if mem.size == MemAccessSize::Mem8 =>
+            {
+                if ctrl.resolve_mem(mem) == self.flag &&
+                    ctx.and_const(ctrl.resolve(value), 0xff) == ctx.const_0()
+                {
+                    if let Some(call) = self.last_call {
+                        single_result_assign(Some(call), &mut self.clear);
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn branch_start(&mut self, _ctrl: &mut Control<'e, '_, '_, Self>) {
+        self.last_call = None;
+    }
+}
+
+struct ClearPlacementOverlaysAnalyzer<'e, E: ExecutionState<'e>> {
+    placement_images: u64,
+    placement_images_end: u64,
+    reads_placement_images: bool,
+    phantom: std::marker::PhantomData<(*const E, &'e ())>,
+}
+
+impl<'e, E: ExecutionState<'e>> scarf::Analyzer<'e> for ClearPlacementOverlaysAnalyzer<'e, E> {
+    type State = analysis::DefaultState;
+    type Exec = E;
+    fn operation(&mut self, ctrl: &mut Control<'e, '_, '_, Self>, op: &Operation<'e>) {
+        if let Operation::Move(_, value) = *op {
+            let value = ctrl.resolve(value);
+            if let Some(mem) = value.if_memory() {
+                let offset = mem.address().1;
+                if offset >= self.placement_images && offset < self.placement_images_end {
+                    self.reads_placement_images = true;
+                    ctrl.end_analysis();
+                }
+            }
+        }
+    }
+}

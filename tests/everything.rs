@@ -1555,6 +1555,13 @@ fn everything_12310g() {
         assert_eq!(analysis.building_placement_has_parent().unwrap(), ctx.mem32c(0x11a44c8));
         assert_eq!(analysis.building_placement_error().unwrap(), ctx.mem32c(0x11a44cc));
         assert_eq!(analysis.building_placement_tile_states().unwrap(), ctx.constant(0x11a4450));
+        assert_eq!(
+            analysis.initialize_building_placement_special_overlays().unwrap().0,
+            0x751f10,
+        );
+        assert_eq!(analysis.create_unit_placement_overlay().unwrap().0, 0x5d4450);
+        assert_eq!(analysis.refresh_building_placement_overlays().unwrap().0, 0x751c10);
+        assert_eq!(analysis.clear_building_placement_overlays().unwrap().0, 0x571580);
     });
     test_with_extra_checks_64(Path::new("12310g.exe"), |ctx, analysis| {
         assert_eq!(analysis.game_screen_rclick().unwrap().0, 0x1403b1490);
@@ -1584,6 +1591,13 @@ fn everything_12310g() {
             analysis.building_placement_tile_states().unwrap(),
             ctx.constant(0x141095710),
         );
+        assert_eq!(
+            analysis.initialize_building_placement_special_overlays().unwrap().0,
+            0x1403aeb70,
+        );
+        assert_eq!(analysis.create_unit_placement_overlay().unwrap().0, 0x1401e0ce0);
+        assert_eq!(analysis.refresh_building_placement_overlays().unwrap().0, 0x1403ae7f0);
+        assert_eq!(analysis.clear_building_placement_overlays().unwrap().0, 0x14018eb80);
     });
 }
 
@@ -1696,6 +1710,9 @@ fn test_nongeneric<'e, E: ExecutionState<'e>>(
             ResizeImagePool | ResizeSpritePool if version < (1, 21, 0, b'a') => continue,
             // UI particles were added in 1.20.10
             UpdateAndDrawParticles if version < (1, 20, 10, b'a') => continue,
+            // Older builds have a separate player 11 unit loop for each kind of building
+            // and inline the check choosing between them to callers.
+            InitializeBuildingPlacementSpecialOverlays if version < (1, 21, 2, b'a') => continue,
             _ => (),
         }
         assert!(result.is_some(), "Missing {}", addr.name());
